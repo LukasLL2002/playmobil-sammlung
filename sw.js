@@ -2,7 +2,7 @@
    Cache-Version an Asset-Query ?v=… anpassen. */
 'use strict';
 
-const CACHE = 'sortiva-v20261112-4';
+const CACHE = 'sortiva-v20261223-1';
 const BASE = new URL('./', self.location).href;
 
 /** Kern-Shell: kleine Start-Assets, kein OCR-Vendor (~21 MB). */
@@ -10,13 +10,14 @@ const PRECACHE = [
   './',
   './index.html',
   './manifest.webmanifest',
-  './style.css?v=20261112-4',
-  './app.js?v=20261112-4',
-  './import.js?v=20261112-4',
-  './lego.js?v=20261112-4',
-  './custom.js?v=20261112-4',
-  './offers.js?v=20261112-4',
-  './install.js?v=20261112-4',
+  './style.css?v=20261223-1',
+  './app.js?v=20261223-1',
+  './import.js?v=20261223-1',
+  './lego.js?v=20261223-1',
+  './custom.js?v=20261223-1',
+  './offers.js?v=20261223-1',
+  './export.js?v=20261223-1',
+  './install.js?v=20261223-1',
   './vendor/supabase/supabase.min.js?v=2.86.0',
   './icons/icon-192.png',
   './icons/icon-512.png',

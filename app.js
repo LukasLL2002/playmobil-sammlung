@@ -5,13 +5,15 @@ const SUPABASE_URL = 'https://nmuwmlmrmktjhquanejk.supabase.co';
 // Öffentlicher Publishable Key (darf im Browser stehen; Schutz läuft über RLS)
 const SUPABASE_KEY = 'sb_publishable_gLdgwbvvbcmTdgdfXI5c1A_7ZNlW1vt';
 const BUCKET = 'bilder';
+const ANL_BUCKET = 'anleitungen';
+const ANL_MAX_BYTES = 50 * 1024 * 1024;
 
 if (!window.supabase?.createClient) {
   throw new Error('Verbindung konnte nicht vorbereitet werden. Bitte Seite neu laden.');
 }
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
-const ASSET_V = '20261112-4';
+const ASSET_V = '20261223-1';
 const _scriptLoads = {};
 function loadScript(src) {
   if (_scriptLoads[src]) return _scriptLoads[src];
@@ -43,7 +45,8 @@ async function openBonView() {
   window.viewBon();
 }
 
-const state = { user: null, isAdmin: false, viewUid: null, viewEmail: null, viewKind: null, viewRecht: null, viewBereich: null, shares: [], merges: [], kisten: [], sets: [], teile: [], loaded: false, imgCache: {},
+const _initialRecovery = /(?:^|[#&?])type=recovery(?:&|$)/i.test((location.hash || '') + '&' + (location.search || ''));
+const state = { user: null, isAdmin: false, recoveryMode: _initialRecovery, viewUid: null, viewEmail: null, viewKind: null, viewRecht: null, viewBereich: null, shares: [], merges: [], kisten: [], sets: [], teile: [], loaded: false, imgCache: {},
   filter: { q: '', farbe: '', kiste: '', set: '', nr: '' } };
 const app = document.getElementById('app');
 
@@ -270,6 +273,277 @@ function galleryEditor(id, paths) {
     async rollback() { if (uploaded.length) { try { await sb.storage.from(BUCKET).remove(uploaded.splice(0)); } catch (e) { console.warn(e); } } },
   };
 }
+
+// ---------- Anleitungen (PDF-Upload oder Original-Link) ----------
+function anleitungenList(row) {
+  if (!row || !Array.isArray(row.anleitungen)) return [];
+  return row.anleitungen.filter(x => x && (x.typ === 'pdf' || x.typ === 'link'));
+}
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1).replace('.', ',') + ' MB';
+}
+function validateAnleitungUrl(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return { ok: false, error: 'Bitte eine Web-Adresse (Link) eingeben.' };
+  // Gefährliche Protokolle sofort ablehnen
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) && !/^https?:/i.test(s)) {
+    return { ok: false, error: 'Nur normale Web-Links (http:// oder https://) sind erlaubt.' };
+  }
+  const withProto = /^https?:\/\//i.test(s) ? s : 'https://' + s;
+  try {
+    const u = new URL(withProto);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return { ok: false, error: 'Nur normale Web-Links (http:// oder https://) sind erlaubt.' };
+    }
+    if (!u.hostname || !u.hostname.includes('.')) {
+      return { ok: false, error: 'Bitte eine vollständige Web-Adresse eingeben (z. B. https://www.lego.com/…).' };
+    }
+    return { ok: true, url: u.href };
+  } catch {
+    return { ok: false, error: 'Diese Web-Adresse sieht nicht gültig aus.' };
+  }
+}
+function validateAnleitungPdf(file) {
+  if (!file) return { ok: false, error: 'Keine Datei ausgewählt.' };
+  const name = String(file.name || '');
+  const mime = String(file.type || '').toLowerCase();
+  if (mime !== 'application/pdf' && !/\.pdf$/i.test(name)) {
+    return { ok: false, error: 'Bitte nur PDF-Dateien (.pdf) hochladen.' };
+  }
+  if (!file.size || file.size <= 0) {
+    return { ok: false, error: 'Die ausgewählte PDF-Datei ist leer.' };
+  }
+  if (file.size > ANL_MAX_BYTES) {
+    return { ok: false, error: 'Die PDF-Datei ist größer als 50 MB. Bitte eine kleinere Datei wählen.' };
+  }
+  return { ok: true };
+}
+function deriveLinkTitle(url) {
+  try {
+    const u = new URL(url);
+    const seg = decodeURIComponent((u.pathname.split('/').filter(Boolean).pop() || '')).replace(/\.pdf$/i, '').trim();
+    if (seg && seg.length >= 3 && seg.length <= 60) return seg;
+    return u.hostname.replace(/^www\./, '') + ' – Anleitung';
+  } catch {
+    return 'Original-Anleitung';
+  }
+}
+async function openAnleitung(item) {
+  if (!item) return;
+  if (item.typ === 'link') {
+    const v = validateAnleitungUrl(item.url);
+    if (!v.ok) return toast(v.error);
+    window.open(v.url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  if (item.typ === 'pdf' && item.pfad) {
+    toast('Anleitung wird geöffnet …', 4000);
+    const { data, error } = await sb.storage.from(ANL_BUCKET).createSignedUrl(item.pfad, 60 * 30);
+    if (error || !data?.signedUrl) return fail(error || new Error('PDF konnte nicht geöffnet werden.'));
+    const win = window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+    if (!win) {
+      const a = document.createElement('a');
+      a.href = data.signedUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+  }
+}
+function anleitungenBadge(row) {
+  const n = anleitungenList(row).length;
+  return n ? `<span class="anl-badge" title="${n} Anleitung${n === 1 ? '' : 'en'}">📄 ${n}</span>` : '';
+}
+function anleitungenDetailHtml(row) {
+  const list = anleitungenList(row);
+  if (!list.length) return '';
+  return `<div class="anl-detail"><h3>📄 Anleitungen</h3><div class="anl-list">${list.map((a, i) => {
+    const ico = a.typ === 'pdf' ? '📄' : '🔗';
+    const sub = a.typ === 'pdf'
+      ? ['PDF', formatBytes(a.groesse)].filter(Boolean).join(' · ')
+      : (() => { try { return new URL(a.url).hostname.replace(/^www\./, ''); } catch { return 'Link'; } })();
+    return `<div class="anl-item">
+      <span class="anl-ico">${ico}</span>
+      <div class="anl-meta"><div class="anl-title">${esc(a.titel || a.dateiname || 'Anleitung')}</div><div class="anl-sub">${esc(sub)}</div></div>
+      <button type="button" class="btn small secondary anl-open" data-anl-open="${i}">Öffnen</button>
+    </div>`;
+  }).join('')}</div></div>`;
+}
+function bindAnleitungenDetail(root, row) {
+  const list = anleitungenList(row);
+  if (!list.length) return;
+  root.querySelectorAll('[data-anl-open]').forEach(btn => {
+    btn.onclick = () => openAnleitung(list[Number(btn.dataset.anlOpen)]).catch(fail);
+  });
+}
+function anleitungenHtml(id) {
+  return `<div class="anl-wrap" id="${id}">
+    <div class="anl-list" data-anl-list></div>
+    <div class="row anl-edit-only" style="margin-top:.45rem;gap:.45rem;flex-wrap:wrap">
+      <label class="btn small secondary grow" style="margin:0;text-align:center">📄 PDF hochladen<input type="file" accept="application/pdf,.pdf" data-anl-pdf hidden></label>
+      <button type="button" class="btn small secondary grow" data-anl-linkbtn>🔗 Original-Link hinzufügen</button>
+    </div>
+    <div class="anl-linkbox hidden anl-edit-only" data-anl-linkbox>
+      <label style="margin-top:.3rem">Link zur Original-Anleitung</label>
+      <input type="url" data-anl-url placeholder="https://www.lego.com/… oder https://www.playmobil.de/…" autocomplete="off">
+      <label>Titel (optional)</label>
+      <input type="text" data-anl-titel placeholder="z. B. Original-Anleitung">
+      <div class="row" style="margin-top:.45rem;gap:.4rem">
+        <button type="button" class="btn small grow" data-anl-addlink>Hinzufügen</button>
+        <button type="button" class="btn small secondary" data-anl-cancellink>Abbrechen</button>
+      </div>
+    </div>
+    <p class="muted anl-status" data-anl-status style="font-size:.82rem;margin:.3rem 0 0"></p>
+  </div>`;
+}
+function anleitungenEditor(id, initialList) {
+  const wrap = document.getElementById(id);
+  const listEl = wrap.querySelector('[data-anl-list]');
+  const pdfInp = wrap.querySelector('[data-anl-pdf]');
+  const linkBtn = wrap.querySelector('[data-anl-linkbtn]');
+  const linkBox = wrap.querySelector('[data-anl-linkbox]');
+  const urlInp = wrap.querySelector('[data-anl-url]');
+  const titelInp = wrap.querySelector('[data-anl-titel]');
+  const addLinkBtn = wrap.querySelector('[data-anl-addlink]');
+  const cancelLinkBtn = wrap.querySelector('[data-anl-cancellink]');
+  const statusEl = wrap.querySelector('[data-anl-status]');
+  const items = (initialList || []).map(a => ({ ...a }));
+  const removedPaths = [];
+  let uploadedPaths = [];
+
+  const render = () => {
+    if (!items.length) {
+      listEl.innerHTML = '<p class="muted" style="margin:.2rem 0;font-size:.88rem">Noch keine Anleitung angehängt.</p>';
+      return;
+    }
+    listEl.innerHTML = items.map((a, i) => {
+      const ico = a.typ === 'pdf' ? '📄' : '🔗';
+      const sub = a.typ === 'pdf'
+        ? [a._file ? 'PDF (wird beim Speichern hochgeladen)' : 'PDF', formatBytes(a.groesse)].filter(Boolean).join(' · ')
+        : (() => { try { return new URL(a.url).hostname.replace(/^www\./, ''); } catch { return a.url || 'Link'; } })();
+      const canOpen = (a.typ === 'link' && a.url) || (a.typ === 'pdf' && a.pfad);
+      return `<div class="anl-item">
+        <span class="anl-ico">${ico}</span>
+        <div class="anl-meta"><div class="anl-title">${esc(a.titel || a.dateiname || 'Anleitung')}</div><div class="anl-sub">${esc(sub)}</div></div>
+        ${canOpen ? `<button type="button" class="btn small secondary" data-open="${i}">Öffnen</button>` : ''}
+        <button type="button" class="btn small danger anl-edit-only" data-rem="${i}" aria-label="Anleitung entfernen" title="Entfernen">🗑️</button>
+      </div>`;
+    }).join('');
+  };
+
+  pdfInp.onchange = e => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const v = validateAnleitungPdf(file);
+    if (!v.ok) return toast(v.error, 4000);
+    const title = (file.name || 'Anleitung.pdf').replace(/\.pdf$/i, '').trim() || 'PDF-Anleitung';
+    items.push({
+      id: crypto.randomUUID(),
+      titel: title,
+      typ: 'pdf',
+      url: '',
+      pfad: null,
+      dateiname: file.name || 'anleitung.pdf',
+      groesse: file.size,
+      hinzugefuegt_am: new Date().toISOString(),
+      _file: file,
+    });
+    render();
+  };
+
+  linkBtn.onclick = () => {
+    linkBox.classList.remove('hidden');
+    urlInp.focus();
+  };
+  cancelLinkBtn.onclick = () => {
+    linkBox.classList.add('hidden');
+    urlInp.value = '';
+    titelInp.value = '';
+  };
+  addLinkBtn.onclick = () => {
+    const v = validateAnleitungUrl(urlInp.value);
+    if (!v.ok) return toast(v.error, 4000);
+    const titel = titelInp.value.trim() || deriveLinkTitle(v.url);
+    items.push({
+      id: crypto.randomUUID(),
+      titel,
+      typ: 'link',
+      url: v.url,
+      pfad: null,
+      dateiname: null,
+      groesse: null,
+      hinzugefuegt_am: new Date().toISOString(),
+    });
+    urlInp.value = '';
+    titelInp.value = '';
+    linkBox.classList.add('hidden');
+    render();
+  };
+
+  listEl.onclick = e => {
+    const rem = e.target.closest('[data-rem]');
+    const op = e.target.closest('[data-open]');
+    if (rem) {
+      e.preventDefault();
+      const [x] = items.splice(Number(rem.dataset.rem), 1);
+      if (x?.typ === 'pdf' && x.pfad) removedPaths.push(x.pfad);
+      render();
+    } else if (op) {
+      e.preventDefault();
+      openAnleitung(items[Number(op.dataset.open)]).catch(fail);
+    }
+  };
+
+  render();
+  return {
+    items,
+    async commit(folder) {
+      const out = [];
+      for (const it of items) {
+        if (it._file) {
+          statusEl.textContent = 'Lädt PDF hoch …';
+          toast('PDF-Anleitung wird hochgeladen …', 10000);
+          const pfad = `${owner()}/${folder}/${crypto.randomUUID()}.pdf`;
+          const up = await sb.storage.from(ANL_BUCKET).upload(pfad, it._file, { contentType: 'application/pdf' });
+          if (up.error) { statusEl.textContent = ''; throw up.error; }
+          it.pfad = pfad;
+          delete it._file;
+          uploadedPaths.push(pfad);
+        }
+        const { _file, ...clean } = it;
+        out.push(clean);
+      }
+      statusEl.textContent = '';
+      return out;
+    },
+    async cleanup() {
+      if (removedPaths.length) {
+        try { await sb.storage.from(ANL_BUCKET).remove(removedPaths.splice(0)); } catch (e) { console.warn(e); }
+      }
+      uploadedPaths = [];
+    },
+    async rollback() {
+      if (uploadedPaths.length) {
+        try { await sb.storage.from(ANL_BUCKET).remove(uploadedPaths.splice(0)); } catch (e) { console.warn(e); }
+      }
+    },
+  };
+}
+async function removeAnleitungenFiles(row) {
+  const paths = anleitungenList(row).filter(a => a.typ === 'pdf' && a.pfad).map(a => a.pfad);
+  if (paths.length) {
+    try { await sb.storage.from(ANL_BUCKET).remove(paths); } catch (e) { console.warn(e); }
+  }
+}
+window.SortivaAnleitungen = { validateAnleitungUrl, validateAnleitungPdf, anleitungenList, formatBytes };
+
 /** Preis kompakt für Listen: „0,76 € je Stück · 2,28 € gesamt“ */
 const priceCompact = (unit, qty) => {
   if (unit == null || unit === '' || Number.isNaN(Number(unit))) return '';
@@ -332,7 +606,13 @@ async function initAuth() {
   );
   state.user = data.session?.user || null;
   await checkAdmin();
-  sb.auth.onAuthStateChange((_e, session) => {
+  sb.auth.onAuthStateChange((event, session) => {
+    if (event === 'PASSWORD_RECOVERY') {
+      state.recoveryMode = true;
+      state.user = session?.user || state.user;
+      setTimeout(() => route(), 0);
+      return;
+    }
     const was = !!state.user; state.user = session?.user || null;
     if (was !== !!state.user) { resetView(); state.isAdmin = false; setTimeout(async () => { await checkAdmin(); route(); }, 0); }
   });
@@ -449,11 +729,70 @@ function renderLogin() {
     if (error) return fail(error);
     toast(data.session ? 'Konto erstellt – willkommen!' : 'Konto erstellt. Bitte den Bestätigungs-Link in der E-Mail öffnen.', 6000);
   };
-  document.getElementById('resetLink').onclick = async e => {
+  document.getElementById('resetLink').onclick = e => {
     e.preventDefault();
-    if (!em()) return toast('Bitte zuerst die E-Mail eingeben.');
-    const { error } = await sb.auth.resetPasswordForEmail(em(), { redirectTo: baseUrl() + '#passwort' });
-    error ? fail(error) : toast('E-Mail zum Zurücksetzen wurde gesendet.');
+    openResetPasswordDialog(em());
+  };
+}
+
+function openResetPasswordDialog(prefillEmail = '') {
+  const d = document.createElement('dialog');
+  d.className = 'resetdlg';
+  d.innerHTML = `<form id="resetForm" novalidate>
+    <h2 style="margin-top:0">🔑 Passwort zurücksetzen</h2>
+    <p class="muted" style="margin-top:0;font-size:.92rem">Gib deine E-Mail-Adresse ein. Wir schicken dir einen Link, mit dem du ein neues Passwort festlegen kannst.</p>
+    <label for="resetEmail">E-Mail</label>
+    <input id="resetEmail" type="email" autocomplete="email" required value="${esc(prefillEmail)}" placeholder="name@beispiel.de">
+    <p id="resetMsg" class="muted" style="font-size:.9rem;margin:.65rem 0 0" aria-live="polite"></p>
+    <div class="row dlgbtns">
+      <button class="btn grow" type="submit" id="resetSendBtn">Link zum Zurücksetzen senden</button>
+      <button class="btn secondary" type="button" id="resetCancelBtn">Abbrechen</button>
+    </div>
+  </form>`;
+  document.body.appendChild(d);
+  d.showModal();
+  const inp = d.querySelector('#resetEmail');
+  const msg = d.querySelector('#resetMsg');
+  const sendBtn = d.querySelector('#resetSendBtn');
+  d.querySelector('#resetCancelBtn').onclick = () => d.close();
+  d.addEventListener('close', () => d.remove());
+  setTimeout(() => inp.focus(), 0);
+  d.querySelector('#resetForm').onsubmit = async e => {
+    e.preventDefault();
+    const email = inp.value.trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      msg.style.color = 'var(--red)';
+      msg.textContent = 'Bitte gib eine gültige E-Mail-Adresse ein.';
+      inp.focus();
+      return;
+    }
+    sendBtn.disabled = true;
+    msg.style.color = '';
+    msg.textContent = 'Wird gesendet …';
+    try {
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: baseUrl() });
+      if (error) {
+        const m = String(error.message || '').toLowerCase();
+        msg.style.color = 'var(--red)';
+        if (m.includes('rate') || m.includes('too many') || error.status === 429) {
+          msg.textContent = 'Zu viele Anfragen in kurzer Zeit. Bitte warte kurz und versuche es dann erneut.';
+        } else if (m.includes('invalid') && m.includes('email')) {
+          msg.textContent = 'Bitte gib eine gültige E-Mail-Adresse ein.';
+        } else {
+          msg.textContent = friendlyError(error);
+        }
+        sendBtn.disabled = false;
+        return;
+      }
+      msg.style.color = '#2e7d32';
+      msg.textContent = 'Falls ein Konto mit dieser E-Mail existiert, haben wir dir einen Link zum Zurücksetzen geschickt. Bitte prüf auch den Spam-Ordner.';
+      sendBtn.textContent = 'Erneut senden';
+      sendBtn.disabled = false;
+    } catch (err) {
+      msg.style.color = 'var(--red)';
+      msg.textContent = friendlyError(err);
+      sendBtn.disabled = false;
+    }
   };
 }
 
@@ -480,6 +819,7 @@ function setMode(mode, tab) {
   renderChrome(mode);
 }
 async function route() {
+  if (state.recoveryMode) return viewPasswort();
   if (!state.user) return renderLogin();
   setLoggedInChrome(true);
   ['topbar', 'tabbar', 'modebar'].forEach(id => document.getElementById(id).classList.remove('hidden'));
@@ -533,7 +873,7 @@ function teilItem(t) {
     <div class="sub">${hasNr(t) ? 'Nr. ' + esc(t.teile_nr) + ' · ' : NR_BADGE + ' '}${cleanNr(t.farbe) ? dot(t.farbe) + esc(t.farbe) : ''}</div>
     <div class="sub">${[k ? '📦 ' + esc(kisteLabel(k)) : '', ...['reserve', 'set'].map(a => { const l = sets.filter(s => setArt(s) === a); return l.length ? artIcon(a) + ' ' + esc(l.map(s => s.set_nummer).join(', ')) : ''; })].filter(Boolean).join(' · ')}</div>
     ${priceSubHtml(t.euro, t.anzahl)}</div>
-    <div class="right"><b>${num(t.anzahl)}×</b></div></a>`;
+    <div class="right"><b>${num(t.anzahl)}×</b>${anleitungenBadge(t)}</div></a>`;
 }
 
 function viewTeile() {
@@ -591,17 +931,20 @@ function viewTeil(id) {
         <dt>${esc(artName('reserve'))} / ${esc(artName('set'))}</dt><dd>${teilSets(t).map(s => `<a class="badge" href="#set/${s.id}">${artIcon(setArt(s))} ${esc(setLabel(s))}</a>`).join('') || '–'}</dd>
         ${t.notiz ? `<dt>Notiz</dt><dd>${esc(t.notiz)}</dd>` : ''}
       </dl>
+      ${anleitungenDetailHtml(t)}
     </div>
     <div class="row">
       <a class="btn grow" href="#teil/${t.id}:bearbeiten">✏️ Bearbeiten</a>
       <button class="btn danger" id="del">🗑️ Löschen</button>
     </div>`;
   bindPhotoStrip(app);
+  bindAnleitungenDetail(app, t);
   document.getElementById('del').onclick = async () => {
     if (!confirm('Dieses Teil wirklich löschen?')) return;
     const { error } = await sb.from('teile').delete().eq('id', t.id);
     if (error) return fail(error);
     if (imgList(t).length) await sb.storage.from(BUCKET).remove(imgList(t));
+    await removeAnleitungenFiles(t);
     state.teile = state.teile.filter(x => x.id !== t.id);
     toast('Gelöscht.'); location.hash = '#teile';
   };
@@ -635,6 +978,8 @@ function teilForm(t) {
       <select id="setSel"></select>
       <div class="row" style="margin-top:.4rem"><button type="button" class="btn small secondary grow" id="newRes">＋ Neu in ${esc(artName('reserve'))}</button><button type="button" class="btn small secondary grow" id="newSet">＋ Neu in ${esc(artName('set'))}</button></div>
       <div id="chips" class="chips"></div>
+      <label>Anleitungen (PDF oder Original-Link)</label>
+      ${anleitungenHtml('tanl')}
       <label for="notiz">Notiz</label><textarea id="notiz">${esc(t.notiz)}</textarea>
       <div style="height:1rem"></div>
       <button class="btn block" type="submit" id="save">💾 Speichern</button>
@@ -645,6 +990,7 @@ function teilForm(t) {
   const fillSets = () => { sSel.innerHTML = `<option value="">Zuordnen …</option>` + setOptions(state.sets.filter(s => !chosenSets.includes(s.id)), false);
     document.getElementById('chips').innerHTML = chosenSets.map(id => { const s = setById(id); return `<span class="chip">${artIcon(setArt(s))} ${esc(setLabel(s))}<button type="button" data-id="${id}" aria-label="entfernen">×</button></span>`; }).join(''); };
   const gal = galleryEditor('tgal', imgList(t));
+  const anl = anleitungenEditor('tanl', anleitungenList(t));
   fillKisten(t.kiste_id); fillSets();
   sSel.onchange = () => { if (sSel.value) { chosenSets.push(Number(sSel.value)); fillSets(); } };
   document.getElementById('chips').onclick = e => { const id = e.target.dataset?.id; if (id) { chosenSets = chosenSets.filter(x => x !== Number(id)); fillSets(); } };
@@ -684,16 +1030,18 @@ function teilForm(t) {
       if (!row.teile_nr && !row.beschreibung && !gal.count()) throw new Error('Bitte mindestens Teile-Nr., Beschreibung oder Foto angeben.');
       row.bilder = await gal.commit('teile');
       row.bild_url = row.bilder[0] || null;
+      try { row.anleitungen = await anl.commit('teile'); } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
       let saved;
       try {
         if (isNew) { const r = await sb.from('teile').insert({ ...row, user_id: owner() }).select().single(); if (r.error) throw r.error; saved = r.data; }
         else { const r = await sb.from('teile').update(row).eq('id', t.id).select().single(); if (r.error) throw r.error; saved = r.data; }
-      } catch (e) { await gal.rollback(); throw e; }
+      } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
       const before = (t.teil_sets || []).map(x => x.set_id);
       const add = chosenSets.filter(x => !before.includes(x)), rem = before.filter(x => !chosenSets.includes(x));
       if (add.length) { const r = await sb.from('teil_sets').insert(add.map(set_id => ({ teil_id: saved.id, set_id, user_id: owner() }))); if (r.error) throw r.error; }
       if (rem.length) { const r = await sb.from('teil_sets').delete().eq('teil_id', saved.id).in('set_id', rem); if (r.error) throw r.error; }
       await gal.cleanup();
+      await anl.cleanup();
       saved.teil_sets = chosenSets.map(set_id => ({ set_id }));
       await loadImageUrls([saved]);
       state.teile = isNew ? [saved, ...state.teile] : state.teile.map(x => x.id === saved.id ? saved : x);
@@ -880,8 +1228,10 @@ function setDialogX(cfg, s, art = 'reserve', opts = {}) {
       <div><label>Teile (laut Anleitung)</label><input name="teile_anzahl" inputmode="numeric" value="${esc(s?.teile_anzahl ?? '')}"></div></div>` : ''}
     <label>Notiz</label><textarea name="notiz">${esc(s?.notiz)}</textarea>
     <label>Fotos</label>${galleryHtml('sgal')}
+    <label>Anleitungen (PDF oder Original-Link)</label>${anleitungenHtml('sanl')}
     <div class="row" style="margin-top:1rem"><button class="btn grow" type="submit">Speichern</button><button class="btn secondary" type="button" data-cancel>Abbrechen</button></div></form>`);
   const gal = galleryEditor('sgal', imgList(s));
+  const anl = anleitungenEditor('sanl', anleitungenList(s));
   dialog.current._save = async d => {
     const f = d.querySelector('form');
     const row = formVals(f, (cfg.lego ? ['set_nummer', 'name', 'notiz', 'jahr', 'teile_anzahl'] : ['set_nummer', 'name', 'notiz']).concat(fromPart ? [] : SET_PART_FIELDS));
@@ -902,6 +1252,7 @@ function setDialogX(cfg, s, art = 'reserve', opts = {}) {
       }
     }
     row.bilder = await gal.commit(cfg.folder);
+    try { row.anleitungen = await anl.commit(cfg.folder); } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
     let r;
     try {
       r = s ? await sb.from(cfg.table).update(row).eq('id', s.id).select().single()
@@ -909,10 +1260,12 @@ function setDialogX(cfg, s, art = 'reserve', opts = {}) {
       if (r.error) throw r.error;
     } catch (e) {
       await gal.rollback();
+      await anl.rollback();
       if (String(e?.code) === '23505') throw new Error('Diese Nummer gibt es hier schon.');
       throw e;
     }
     await gal.cleanup();
+    await anl.cleanup();
     cfg.put((s ? cfg.list().map(x => x.id === s.id ? r.data : x) : [...cfg.list(), r.data]).sort((a, b) => sortNat(a.set_nummer, b.set_nummer)));
     toast(fromPart ? 'Angelegt und zugeordnet – bitte das Teil noch speichern.' : 'Gespeichert ✔', fromPart ? 4500 : 2500); return r.data;
   };
@@ -1009,7 +1362,7 @@ function setListItem(s, n, da, href, extra = '', teile = []) {
     <div class="info"><div class="title">${esc(s.set_nummer)} ${esc(s.name || '')}</div>
     ${s.beschreibung ? `<div class="sub">${esc(s.beschreibung)}</div>` : ''}
     <div class="sub">${extra}${num(n)} Teile erfasst</div></div>
-    <div class="right">${da == null ? `<b>${num(n)}</b>` : `<span class="badge ${da === n ? 'green' : 'red'}">${da}/${n} da</span>`}</div></a>`;
+    <div class="right">${da == null ? `<b>${num(n)}</b>` : `<span class="badge ${da === n ? 'green' : 'red'}">${da}/${n} da</span>`}${anleitungenBadge(s)}</div></a>`;
 }
 /** Angaben eines Reserve/Set-Eintrags (wie bei Teilen) */
 function setFactsHtml(s) {
@@ -1081,6 +1434,7 @@ function viewSet(id) {
       <h1 style="margin-bottom:.3rem">${artIcon(art)} ${esc(s.set_nummer)} ${esc(s.name || '')}</h1>
       ${setFactsHtml(s, false)}
       ${s.notiz ? `<p>${esc(s.notiz)}</p>` : ''}
+      ${anleitungenDetailHtml(s)}
       <p><span class="badge green">${da.length} Teile vorhanden</span>${fehlt.length ? `<span class="badge red">${fehlt.length} fehlen</span>` : ''}<span class="badge">${num(sum.stueck)} Stück</span><span class="badge">${euro(sum.wert)}</span></p>
       <div class="row"><a class="btn small" href="#teil/neu?set=${s.id}">＋ Teil zuordnen</a><button class="btn small secondary" id="es">✏️ Bearbeiten</button>
       ${teile.length ? '' : '<button class="btn small danger" id="ds">🗑️ Löschen</button>'}</div>
@@ -1088,10 +1442,12 @@ function viewSet(id) {
     ${fehlt.length ? `<h2>Fehlt (Anzahl 0)</h2><div class="list">${fehlt.map(teilItem).join('')}</div>` : ''}
     <h2>Vorhanden</h2><div class="list">${da.map(teilItem).join('') || '<div class="card center muted">Noch keine Teile zugeordnet.</div>'}</div>`;
   bindPhotoStrip(app);
+  bindAnleitungenDetail(app, s);
   document.getElementById('es').onclick = async () => { const r = await setDialog(s); if (r) { if (r.id !== s.id) location.hash = '#set/' + r.id; else route(); } };
   const ds = document.getElementById('ds');
   if (ds) ds.onclick = async () => { if (!confirm('Wirklich löschen?')) return; const { error } = await sb.from('sets').delete().eq('id', s.id); if (error) return fail(error);
     if (imgList(s).length) sb.storage.from(BUCKET).remove(imgList(s)).catch(console.warn);
+    removeAnleitungenFiles(s);
     state.sets = state.sets.filter(x => x.id !== s.id); location.hash = back; };
 }
 
@@ -1117,15 +1473,18 @@ function viewStats() {
     </div>
     ${topK.length ? `<h2>Wertvollste Kisten</h2><div class="list">${topK.map(x => `<a class="item" href="#kiste/${x.k.id}"><div class="thumb">📦</div><div class="info"><div class="title">${esc(kisteLabel(x.k))}</div><div class="sub">${num(x.stueck)} Stück</div></div><div class="right">${euro(x.wert)}</div></a>`).join('')}</div>` : ''}
     <h2>Daten übernehmen &amp; sichern</h2>
-    <div class="card"><a class="btn block secondary" href="#import">📥 Aus Excel oder Tabelle übernehmen</a>
+    <div class="card"><button class="btn block" id="openExportBtn">⬇️ Daten herunterladen (Excel, Backup, CSV, HTML)</button>
       <div style="height:.5rem"></div>
-      <button class="btn block" id="csv">⬇️ Als Tabelle speichern</button>
+      <a class="btn block secondary" href="#import">📥 Aus Excel oder Tabelle übernehmen</a>
       <div style="height:.5rem"></div>
-      <button class="btn block secondary" id="csvSets">⬇️ ${esc(artName('reserve'))} &amp; ${esc(artName('set'))} als Tabelle</button></div>
+      <button class="btn block secondary" id="csv">⬇️ Playmobil-Teile als CSV</button>
+      <div style="height:.5rem"></div>
+      <button class="btn block secondary" id="csvSets">⬇️ ${esc(artName('reserve'))} &amp; ${esc(artName('set'))} als CSV</button></div>
     <h2>Aufräumen</h2><div class="card"><a class="btn block secondary" id="dupBtn" href="#doppelte">🔁 Doppelte prüfen</a>
       <p class="muted" style="font-size:.85rem;margin:.4rem 0 0">Einträge in ${esc(artName('reserve'))} &amp; ${esc(artName('set'))} mit gleicher oder ähnlicher Nummer finden und zusammenführen.</p></div>
-    ${state.viewUid ? '' : `<h2>Einstellungen</h2><div class="card">${renameTabsBtn('pm')}</div>`}
+    ${state.viewUid ? '' : `<h2>Einstellungen</h2><div class="card">${renameTabsBtn('pm')}<div style="height:.5rem"></div><a class="btn block secondary" href="#passwort">🔑 Passwort ändern</a></div>`}
     <p class="muted center" style="font-size:.85rem">Angemeldet als ${esc(state.user.email)}</p>`;
+  document.getElementById('openExportBtn').onclick = () => openExportDialog('all');
   document.getElementById('csv').onclick = exportCsv;
   document.getElementById('csvSets').onclick = () => exportSetsCsv(false);
   bindRenameTabs();
@@ -1143,10 +1502,68 @@ function exportCsv() {
   document.body.appendChild(a); a.click(); a.remove();
 }
 
-// ---------- Passwort neu setzen (nach Reset-Link) ----------
+// ---------- Passwort neu setzen (nach Reset-Link oder aus Einstellungen) ----------
 function viewPasswort() {
-  app.innerHTML = `<div class="card login"><h1>Neues Passwort</h1><form id="pf"><label>Neues Passwort</label><input id="np" type="password" minlength="6" required autocomplete="new-password"><div style="height:1rem"></div><button class="btn block">Speichern</button></form></div>`;
-  document.getElementById('pf').onsubmit = async e => { e.preventDefault(); const { error } = await sb.auth.updateUser({ password: document.getElementById('np').value }); if (error) return fail(error); toast('Passwort geändert ✔'); location.hash = '#teile'; };
+  if (state.recoveryMode) {
+    document.getElementById('topbar').classList.remove('hidden');
+    document.getElementById('tabbar').classList.add('hidden');
+    document.getElementById('modebar').classList.add('hidden');
+    document.getElementById('adminBanner').classList.add('hidden');
+  }
+  app.innerHTML = `<div class="card login">
+    <h1 style="margin-top:0">🔑 Neues Passwort festlegen</h1>
+    <p class="muted" style="margin-top:0;font-size:.92rem">Wähle ein neues Passwort mit mindestens 6 Zeichen.</p>
+    <form id="pf" novalidate>
+      <label for="np">Neues Passwort</label>
+      <div class="pw-wrap"><input id="np" type="password" minlength="6" required autocomplete="new-password" placeholder="Mindestens 6 Zeichen"><button type="button" class="pw-eye" data-eye="np" aria-label="Passwort anzeigen" title="Anzeigen">👁️</button></div>
+      <label for="np2">Neues Passwort wiederholen</label>
+      <div class="pw-wrap"><input id="np2" type="password" minlength="6" required autocomplete="new-password" placeholder="Passwort wiederholen"><button type="button" class="pw-eye" data-eye="np2" aria-label="Passwort anzeigen" title="Anzeigen">👁️</button></div>
+      <p id="pwErr" style="color:var(--red);font-size:.9rem;margin:.6rem 0 0" aria-live="polite"></p>
+      <div style="height:.85rem"></div>
+      <button class="btn block" type="submit" id="pwSaveBtn">Neues Passwort speichern</button>
+      <div style="height:.5rem"></div>
+      <button class="btn secondary block" type="button" id="pwCancelBtn">Abbrechen</button>
+    </form>
+  </div>`;
+  app.querySelectorAll('[data-eye]').forEach(btn => {
+    btn.onclick = () => {
+      const inp = document.getElementById(btn.dataset.eye);
+      if (!inp) return;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.textContent = show ? '🙈' : '👁️';
+    };
+  });
+  const finish = targetHash => {
+    state.recoveryMode = false;
+    try { history.replaceState(null, '', baseUrl() + (targetHash || '')); } catch { location.hash = targetHash || ''; }
+    route();
+  };
+  document.getElementById('pwCancelBtn').onclick = () => finish(state.user ? '#teile' : '');
+  document.getElementById('pf').onsubmit = async e => {
+    e.preventDefault();
+    const p1 = document.getElementById('np').value;
+    const p2 = document.getElementById('np2').value;
+    const errEl = document.getElementById('pwErr');
+    const saveBtn = document.getElementById('pwSaveBtn');
+    errEl.textContent = '';
+    if (p1.length < 6) { errEl.textContent = 'Das Passwort muss mindestens 6 Zeichen lang sein.'; return; }
+    if (p1 !== p2) { errEl.textContent = 'Die beiden Passwörter stimmen nicht überein.'; return; }
+    saveBtn.disabled = true;
+    try {
+      const { error } = await sb.auth.updateUser({ password: p1 });
+      if (error) {
+        errEl.textContent = friendlyError(error);
+        saveBtn.disabled = false;
+        return;
+      }
+      toast('Neues Passwort gespeichert ✔', 4000);
+      finish('#teile');
+    } catch (err) {
+      errEl.textContent = friendlyError(err);
+      saveBtn.disabled = false;
+    }
+  };
 }
 
 // =====================================================================
@@ -2588,15 +3005,19 @@ function vStats() {
     <h2>Daten &amp; Angebote</h2>
     <div class="card">
       <p class="muted" style="margin-top:0;font-size:.9rem">Deine Daten als Excel-Datei herunterladen. Fotos bleiben in der App.</p>
-      <button class="btn block" id="xlsx" style="background:#2e7d32">⬇️ Als Excel speichern</button>
+      <button class="btn block" id="openExportBtn">⬇️ Daten herunterladen (Excel, Backup, CSV, HTML)</button>
+      <div style="height:.5rem"></div>
+      <button class="btn block secondary" id="xlsx">📊 Vorrat als Excel speichern</button>
       <div style="height:.5rem"></div>
       <a class="btn block secondary" href="#v/import">📥 Aus Excel oder Tabelle übernehmen</a>
       <div style="height:.5rem"></div>
-      <button class="btn block secondary" id="csv">⬇️ Als Tabelle speichern</button>
+      <button class="btn block secondary" id="csv">⬇️ Vorrat als CSV speichern</button>
       <div style="height:.5rem"></div>
       <a class="btn block secondary" href="#v/plz">📍 PLZ &amp; Märkte in der Nähe</a>
-    </div>`;
+    </div>
+    ${state.viewUid ? '' : `<h2>Einstellungen</h2><div class="card"><a class="btn block secondary" href="#passwort">🔑 Passwort ändern</a></div>`}`;
   const l = document.getElementById('list'); if (l) bindQty(l, () => route());
+  document.getElementById('openExportBtn').onclick = () => openExportDialog('vorrat');
   document.getElementById('csv').onclick = vExportCsv;
   document.getElementById('xlsx').onclick = () => vExportXlsx().catch(fail);
 }

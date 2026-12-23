@@ -85,6 +85,7 @@ function viewBereichVerwaltung() {
   document.getElementById('brand').textContent = '📁 Eigene Bereiche';
   app.innerHTML = `<h1>📁 Eigene Bereiche</h1>
     <p class="muted">Lege weitere Sammlungen oder Inventare an (z.B. Briefmarken, Werkzeug, Bücher).</p>
+    <div style="margin-bottom:.75rem"><button class="btn secondary block" id="openExportBtn">⬇️ Daten herunterladen (Excel, Backup, CSV, HTML)</button></div>
     <div class="list">${cstate.bereiche.map(b => `<div class="card" style="margin:0;border-left:4px solid ${esc(b.farbe)}">
       <b>${esc(b.icon)} ${esc(b.name)}</b> <span class="badge">${b.vorlage === 'inventar' ? 'Inventar' : 'Sammlung'}</span>
       <div class="row" style="margin-top:.5rem">
@@ -101,6 +102,7 @@ function viewBereichVerwaltung() {
         <label>Vorlage</label><select name="vorlage"><option value="sammlung">Sammlung (Teile/Objekte)</option><option value="inventar">Inventar (mit Beständen)</option></select>
         <div style="height:.8rem"></div><button class="btn block">＋ Anlegen</button>
       </form></div>`;
+  const expBtn = document.getElementById('openExportBtn'); if (expBtn) expBtn.onclick = () => openExportDialog('custom');
   document.getElementById('nb').onsubmit = async e => {
     e.preventDefault();
     const v = formVals(e.target, ['name', 'icon', 'farbe', 'vorlage']);
