@@ -72,6 +72,7 @@ function lMatches(t, f) {
   if (f.set && !(t.lego_teil_sets || []).some(x => String(x.set_id) === f.set)) return false;
   if (f.nr === 'ohne' && hasNr(t)) return false;
   if (f.nr === 'mit' && !hasNr(t)) return false;
+  if (!anleitungFilterMatch(t, f.anl)) return false;
   if (!f.q) return true;
   const hay = norm([t.teile_nr, t.farbe, t.beschreibung, t.notiz, lkisteLabel(lkisteById(t.kiste_id)), ...lteilSets(t).map(lsetLabel)].join(' '));
   return norm(f.q).split(/\s+/).filter(Boolean).every(w => hay.includes(w));
@@ -87,6 +88,7 @@ function lTeile() {
       <select id="fKiste"><option value="">Alle Kisten</option><option value="none" ${f.kiste === 'none' ? 'selected' : ''}>Ohne Kiste</option>${lstate.kisten.map(k => `<option value="${k.id}" ${String(k.id) === f.kiste ? 'selected' : ''}>${esc(lkisteLabel(k))}</option>`).join('')}</select>
       <select id="fSet"><option value="">Alle ${esc(artName('reserve', true))} &amp; ${esc(artName('set', true))}</option>${setOptions(lstate.sets, true, f.set)}</select>
       <select id="fNr"><option value="">Alle Nummern</option><option value="mit" ${f.nr === 'mit' ? 'selected' : ''}>Mit Nummer</option><option value="ohne" ${f.nr === 'ohne' ? 'selected' : ''}>Ohne Nummer</option></select>
+      ${anleitungFilterHtml('fAnl', f.anl)}
     </div>
     <div class="row" style="margin:.4rem 0 .6rem;gap:.4rem;flex-wrap:wrap">
       <a class="btn small" href="#l/teil/neu" style="background:#f9a825;color:#111">＋ Teil</a>
@@ -106,7 +108,7 @@ function lTeile() {
         <div class="sub">${hasNr(t) ? esc(t.teile_nr) + ' · ' : NR_BADGE + ' '}${cleanNr(t.farbe) ? dot(t.farbe) + ' ' + esc(t.farbe) : ''}${k ? ' · 📦 ' + esc(lkisteLabel(k)) : ''}</div>
         <div class="sub">${lteilSets(t).map(s => artIcon(setArt(s)) + ' ' + esc(lsetLabel(s))).join(' · ')}</div>
         ${priceSubHtml(t.euro, t.anzahl)}</div>
-        <div class="right"><b>${num(t.anzahl)}×</b>${anleitungenBadge(t)}</div></a>`;
+        <div class="right"><b>${num(t.anzahl)}×</b>${anleitungBadge(t)}</div></a>`;
     }).join('') || (lstate.teile.length ? '<div class="card center muted">Nichts gefunden.</div>'
       : '<div class="card center"><p>Noch keine LEGO-Teile.</p><a class="btn" href="#l/teil/neu" style="background:#f9a825;color:#111">＋ Erstes Teil</a><div style="height:.5rem"></div><a class="btn secondary" href="#l/import">📥 Importieren</a></div>');
   };
@@ -115,6 +117,7 @@ function lTeile() {
   document.getElementById('fKiste').onchange = e => { f.kiste = e.target.value; render(); };
   document.getElementById('fSet').onchange = e => { f.set = e.target.value; render(); };
   document.getElementById('fNr').onchange = e => { f.nr = e.target.value; render(); };
+  document.getElementById('fAnl').onchange = e => { f.anl = e.target.value; render(); };
   render();
 }
 
@@ -136,16 +139,14 @@ function lTeil(id) {
         ${t.euro != null ? `<p class="price">${esc(priceLine(t.euro, t.anzahl))}</p>` : ''}
         ${sets.length ? `<p>${sets.map(s => `<a class="badge" href="#l/set/${s.id}">${artIcon(setArt(s))} ${esc(lsetLabel(s))}</a>`).join(' ')}</p>` : ''}
         ${t.notiz ? `<p class="muted">${esc(t.notiz)}</p>` : ''}
-        ${anleitungenDetailHtml(t)}
+        ${anleitungDetailHtml(t)}
         <div class="row"><a class="btn grow" href="#l/teil/${t.id}:bearbeiten">✏️ Bearbeiten</a>
           <button class="btn danger grow" id="del">🗑️ Löschen</button></div></div>`;
     bindPhotoStrip(app);
-    bindAnleitungenDetail(app, t);
     document.getElementById('del').onclick = async () => {
       if (!confirm('Teil löschen?')) return;
       const { error } = await sb.from('lego_teile').delete().eq('id', t.id); if (error) return fail(error);
       if (imgList(t).length) await sb.storage.from(BUCKET).remove(imgList(t));
-      await removeAnleitungenFiles(t);
       lstate.teile = lstate.teile.filter(x => x.id !== t.id); toast('Gelöscht.'); location.hash = '#l/teile';
     };
     return;
@@ -165,7 +166,7 @@ function lTeil(id) {
       <label>${esc(artName('reserve', true))} / ${esc(artName('set', true))}</label><div id="setTags" class="row" style="flex-wrap:wrap"></div><select id="addSet"></select>
       <div class="row" style="margin-top:.4rem"><button type="button" class="btn small secondary grow" id="newRes">＋ Neu in ${esc(artName('reserve', true))}</button><button type="button" class="btn small secondary grow" id="newSet">＋ Neu in ${esc(artName('set', true))}</button></div>
       <label>Fotos</label>${galleryHtml('lgal')}
-      <label>Anleitungen (PDF oder Original-Link)</label>${anleitungenHtml('lanl')}
+      <label>Anleitung</label>${anleitungChoiceHtml('lanl', t)}
       <label>Notiz</label><textarea id="notiz">${esc(t.notiz)}</textarea>
       <div style="height:1rem"></div><button class="btn block" style="background:#f9a825;color:#111">💾 Speichern</button>
     </form>`;
@@ -181,7 +182,7 @@ function lTeil(id) {
   document.getElementById('nk').onclick = async () => { const k = await lKisteDialog(); if (k) fillK(k.id); };
   bindNrField('lego', () => document.getElementById('bes').value.trim());
   const gal = galleryEditor('lgal', imgList(t));
-  const anl = anleitungenEditor('lanl', anleitungenList(t));
+  const anl = bindAnleitungChoice('lanl');
   const addNewSet = async art => { const s = await setDialogX(SETCFG.lego, null, art, { fromPart: true, kiste_id: kSel.value || null }); if (s && !chosenSets.includes(s.id)) chosenSets.push(s.id); renderTags(); fillS(); };
   document.getElementById('newRes').onclick = () => addNewSet('reserve');
   document.getElementById('newSet').onclick = () => addNewSet('set');
@@ -211,12 +212,11 @@ function lTeil(id) {
       if (!row.teile_nr && !row.beschreibung && !gal.count()) throw new Error('Bitte Nr., Beschreibung oder Foto angeben.');
       row.bilder = await gal.commit('lego');
       row.bild_url = row.bilder[0] || null;
-      try { row.anleitungen = await anl.commit('lego'); } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
+      row.anleitung_vorhanden = anl.value();
       const r = isNew ? await sb.from('lego_teile').insert({ ...row, user_id: owner() }).select().single()
         : await sb.from('lego_teile').update(row).eq('id', t.id).select().single();
-      if (r.error) { await gal.rollback(); await anl.rollback(); throw r.error; }
+      if (r.error) { await gal.rollback(); throw r.error; }
       await gal.cleanup();
-      await anl.cleanup();
       await sb.from('lego_teil_sets').delete().eq('teil_id', r.data.id);
       if (chosenSets.length) await sb.from('lego_teil_sets').insert(chosenSets.map(set_id => ({ teil_id: r.data.id, set_id, user_id: owner() })));
       const { data: full } = await sb.from('lego_teile').select('*, lego_teil_sets(set_id)').eq('id', r.data.id).single();
@@ -261,7 +261,7 @@ function lSets(art = 'reserve') {
   app.innerHTML = `<h1>${artIcon(art)} LEGO – ${esc(nm)}</h1>
     <div class="row" style="margin-bottom:.8rem"><button class="btn grow" id="ns" style="background:#f9a825;color:#111">＋ Neu in ${esc(nm)}</button>
       <a class="btn secondary" href="#l/rebrickable?art=${art}">🔎 Bei Rebrickable suchen</a></div>
-    ${setSearchHtml(nm, setSearchQ['lego-' + art])}`;
+    ${setSearchHtml(nm, setSearchQ['lego-' + art], setSearchQ['lego-' + art + '-anl'])}`;
   bindSetSearch('lego-' + art, list, nm, s => {
     const teile = lstate.teile.filter(t => (t.lego_teil_sets || []).some(x => x.set_id === s.id)); const n = teile.length;
     const extra = `${s.jahr ? s.jahr + ' · ' : ''}${s.teile_anzahl ? num(s.teile_anzahl) + ' Teile laut Anleitung · ' : ''}`;
@@ -279,17 +279,15 @@ function lSet(id) {
       <p class="muted">${s.jahr || ''}${s.teile_anzahl ? ' · ' + num(s.teile_anzahl) + ' Teile laut Anleitung' : ''}</p>
       ${setFactsHtml(s, true)}
       ${s.notiz ? `<p>${esc(s.notiz)}</p>` : ''}
-      ${anleitungenDetailHtml(s)}
+      ${anleitungDetailHtml(s)}
       <div class="row"><button class="btn small secondary" id="es">✏️ Bearbeiten</button><button class="btn small danger" id="ds">🗑️ Löschen</button></div></div>
-    <div class="list">${teile.map(t => `<a class="card item" href="#l/teil/${t.id}">${thumb(t)}<div class="info"><div class="title">${esc(lteilTitle(t))}</div>${priceSubHtml(t.euro, t.anzahl)}</div><div class="right"><b>${num(t.anzahl)}×</b>${anleitungenBadge(t)}</div></a>`).join('') || '<div class="card center muted">Keine Teile verknüpft.</div>'}</div>`;
+    <div class="list">${teile.map(t => `<a class="card item" href="#l/teil/${t.id}">${thumb(t)}<div class="info"><div class="title">${esc(lteilTitle(t))}</div>${priceSubHtml(t.euro, t.anzahl)}</div><div class="right"><b>${num(t.anzahl)}×</b>${anleitungBadge(t)}</div></a>`).join('') || '<div class="card center muted">Keine Teile verknüpft.</div>'}</div>`;
   bindPhotoStrip(app);
-  bindAnleitungenDetail(app, s);
   document.getElementById('es').onclick = async () => { const r = await setDialogX(SETCFG.lego, s); if (r) { if (r.id !== s.id) location.hash = '#l/set/' + r.id; else lSet(r.id); } };
   document.getElementById('ds').onclick = async () => {
     if (!confirm('Wirklich löschen? Die Teile bleiben erhalten.')) return;
     const { error } = await sb.from('lego_sets').delete().eq('id', s.id); if (error) return fail(error);
     if (imgList(s).length) sb.storage.from(BUCKET).remove(imgList(s)).catch(console.warn);
-    removeAnleitungenFiles(s);
     lstate.sets = lstate.sets.filter(x => x.id !== s.id); location.hash = back;
   };
 }

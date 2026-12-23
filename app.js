@@ -5,15 +5,13 @@ const SUPABASE_URL = 'https://nmuwmlmrmktjhquanejk.supabase.co';
 // Öffentlicher Publishable Key (darf im Browser stehen; Schutz läuft über RLS)
 const SUPABASE_KEY = 'sb_publishable_gLdgwbvvbcmTdgdfXI5c1A_7ZNlW1vt';
 const BUCKET = 'bilder';
-const ANL_BUCKET = 'anleitungen';
-const ANL_MAX_BYTES = 50 * 1024 * 1024;
 
 if (!window.supabase?.createClient) {
   throw new Error('Verbindung konnte nicht vorbereitet werden. Bitte Seite neu laden.');
 }
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
-const ASSET_V = '20261223-1';
+const ASSET_V = '20261223-2';
 const _scriptLoads = {};
 function loadScript(src) {
   if (_scriptLoads[src]) return _scriptLoads[src];
@@ -274,275 +272,50 @@ function galleryEditor(id, paths) {
   };
 }
 
-// ---------- Anleitungen (PDF-Upload oder Original-Link) ----------
-function anleitungenList(row) {
-  if (!row || !Array.isArray(row.anleitungen)) return [];
-  return row.anleitungen.filter(x => x && (x.typ === 'pdf' || x.typ === 'link'));
+// ---------- Anleitung: vorhanden / fehlt / keine Angabe ----------
+// anleitung_vorhanden: true = vorhanden, false = fehlt, null/undefined = keine Angabe
+const anlStatus = row => (row && row.anleitung_vorhanden === true) ? true : (row && row.anleitung_vorhanden === false) ? false : null;
+const anlKey = row => { const v = anlStatus(row); return v === true ? 'ja' : v === false ? 'nein' : 'offen'; };
+const anlText = row => { const v = anlStatus(row); return v === true ? 'Vorhanden' : v === false ? 'Fehlt' : ''; };
+/** Dezentes Badge auf Listen-Karten; bei „keine Angabe“ nichts */
+function anleitungBadge(row) {
+  const v = anlStatus(row);
+  if (v === true) return '<span class="anl-badge ok">📄 vorhanden</span>';
+  if (v === false) return '<span class="anl-badge miss">📄 fehlt</span>';
+  return '';
 }
-function formatBytes(bytes) {
-  const n = Number(bytes);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
-  return (n / (1024 * 1024)).toFixed(1).replace('.', ',') + ' MB';
+/** Anzeige in der Detailansicht */
+function anleitungDetailHtml(row) {
+  const v = anlStatus(row);
+  if (v === true) return '<p class="anl-detail"><span class="anl-badge ok">📄 Anleitung: Vorhanden</span></p>';
+  if (v === false) return '<p class="anl-detail"><span class="anl-badge miss">📄 Anleitung: Fehlt</span></p>';
+  return '';
 }
-function validateAnleitungUrl(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) return { ok: false, error: 'Bitte eine Web-Adresse (Link) eingeben.' };
-  // Gefährliche Protokolle sofort ablehnen
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) && !/^https?:/i.test(s)) {
-    return { ok: false, error: 'Nur normale Web-Links (http:// oder https://) sind erlaubt.' };
-  }
-  const withProto = /^https?:\/\//i.test(s) ? s : 'https://' + s;
-  try {
-    const u = new URL(withProto);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-      return { ok: false, error: 'Nur normale Web-Links (http:// oder https://) sind erlaubt.' };
-    }
-    if (!u.hostname || !u.hostname.includes('.')) {
-      return { ok: false, error: 'Bitte eine vollständige Web-Adresse eingeben (z. B. https://www.lego.com/…).' };
-    }
-    return { ok: true, url: u.href };
-  } catch {
-    return { ok: false, error: 'Diese Web-Adresse sieht nicht gültig aus.' };
-  }
+/** Drei große Tipp-Schaltflächen im Formular */
+function anleitungChoiceHtml(id, row) {
+  const cur = anlKey(row), dis = document.body.classList.contains('readonly') ? ' disabled' : '';
+  const opts = [['offen', '— Keine Angabe'], ['ja', '✅ Vorhanden'], ['nein', '❌ Fehlt']];
+  return '<div class="anl-seg" id="' + id + '" role="radiogroup" aria-label="Anleitung" data-val="' + cur + '">'
+    + opts.map(([k, l]) => '<button type="button" role="radio" data-anl="' + k + '" aria-checked="' + (cur === k) + '" class="' + (cur === k ? 'on' : '') + '"' + dis + '>' + l + '</button>').join('')
+    + '</div>';
 }
-function validateAnleitungPdf(file) {
-  if (!file) return { ok: false, error: 'Keine Datei ausgewählt.' };
-  const name = String(file.name || '');
-  const mime = String(file.type || '').toLowerCase();
-  if (mime !== 'application/pdf' && !/\.pdf$/i.test(name)) {
-    return { ok: false, error: 'Bitte nur PDF-Dateien (.pdf) hochladen.' };
-  }
-  if (!file.size || file.size <= 0) {
-    return { ok: false, error: 'Die ausgewählte PDF-Datei ist leer.' };
-  }
-  if (file.size > ANL_MAX_BYTES) {
-    return { ok: false, error: 'Die PDF-Datei ist größer als 50 MB. Bitte eine kleinere Datei wählen.' };
-  }
-  return { ok: true };
-}
-function deriveLinkTitle(url) {
-  try {
-    const u = new URL(url);
-    const seg = decodeURIComponent((u.pathname.split('/').filter(Boolean).pop() || '')).replace(/\.pdf$/i, '').trim();
-    if (seg && seg.length >= 3 && seg.length <= 60) return seg;
-    return u.hostname.replace(/^www\./, '') + ' – Anleitung';
-  } catch {
-    return 'Original-Anleitung';
-  }
-}
-async function openAnleitung(item) {
-  if (!item) return;
-  if (item.typ === 'link') {
-    const v = validateAnleitungUrl(item.url);
-    if (!v.ok) return toast(v.error);
-    window.open(v.url, '_blank', 'noopener,noreferrer');
-    return;
-  }
-  if (item.typ === 'pdf' && item.pfad) {
-    toast('Anleitung wird geöffnet …', 4000);
-    const { data, error } = await sb.storage.from(ANL_BUCKET).createSignedUrl(item.pfad, 60 * 30);
-    if (error || !data?.signedUrl) return fail(error || new Error('PDF konnte nicht geöffnet werden.'));
-    const win = window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
-    if (!win) {
-      const a = document.createElement('a');
-      a.href = data.signedUrl;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }
-  }
-}
-function anleitungenBadge(row) {
-  const n = anleitungenList(row).length;
-  return n ? `<span class="anl-badge" title="${n} Anleitung${n === 1 ? '' : 'en'}">📄 ${n}</span>` : '';
-}
-function anleitungenDetailHtml(row) {
-  const list = anleitungenList(row);
-  if (!list.length) return '';
-  return `<div class="anl-detail"><h3>📄 Anleitungen</h3><div class="anl-list">${list.map((a, i) => {
-    const ico = a.typ === 'pdf' ? '📄' : '🔗';
-    const sub = a.typ === 'pdf'
-      ? ['PDF', formatBytes(a.groesse)].filter(Boolean).join(' · ')
-      : (() => { try { return new URL(a.url).hostname.replace(/^www\./, ''); } catch { return 'Link'; } })();
-    return `<div class="anl-item">
-      <span class="anl-ico">${ico}</span>
-      <div class="anl-meta"><div class="anl-title">${esc(a.titel || a.dateiname || 'Anleitung')}</div><div class="anl-sub">${esc(sub)}</div></div>
-      <button type="button" class="btn small secondary anl-open" data-anl-open="${i}">Öffnen</button>
-    </div>`;
-  }).join('')}</div></div>`;
-}
-function bindAnleitungenDetail(root, row) {
-  const list = anleitungenList(row);
-  if (!list.length) return;
-  root.querySelectorAll('[data-anl-open]').forEach(btn => {
-    btn.onclick = () => openAnleitung(list[Number(btn.dataset.anlOpen)]).catch(fail);
-  });
-}
-function anleitungenHtml(id) {
-  return `<div class="anl-wrap" id="${id}">
-    <div class="anl-list" data-anl-list></div>
-    <div class="row anl-edit-only" style="margin-top:.45rem;gap:.45rem;flex-wrap:wrap">
-      <label class="btn small secondary grow" style="margin:0;text-align:center">📄 PDF hochladen<input type="file" accept="application/pdf,.pdf" data-anl-pdf hidden></label>
-      <button type="button" class="btn small secondary grow" data-anl-linkbtn>🔗 Original-Link hinzufügen</button>
-    </div>
-    <div class="anl-linkbox hidden anl-edit-only" data-anl-linkbox>
-      <label style="margin-top:.3rem">Link zur Original-Anleitung</label>
-      <input type="url" data-anl-url placeholder="https://www.lego.com/… oder https://www.playmobil.de/…" autocomplete="off">
-      <label>Titel (optional)</label>
-      <input type="text" data-anl-titel placeholder="z. B. Original-Anleitung">
-      <div class="row" style="margin-top:.45rem;gap:.4rem">
-        <button type="button" class="btn small grow" data-anl-addlink>Hinzufügen</button>
-        <button type="button" class="btn small secondary" data-anl-cancellink>Abbrechen</button>
-      </div>
-    </div>
-    <p class="muted anl-status" data-anl-status style="font-size:.82rem;margin:.3rem 0 0"></p>
-  </div>`;
-}
-function anleitungenEditor(id, initialList) {
+function bindAnleitungChoice(id) {
   const wrap = document.getElementById(id);
-  const listEl = wrap.querySelector('[data-anl-list]');
-  const pdfInp = wrap.querySelector('[data-anl-pdf]');
-  const linkBtn = wrap.querySelector('[data-anl-linkbtn]');
-  const linkBox = wrap.querySelector('[data-anl-linkbox]');
-  const urlInp = wrap.querySelector('[data-anl-url]');
-  const titelInp = wrap.querySelector('[data-anl-titel]');
-  const addLinkBtn = wrap.querySelector('[data-anl-addlink]');
-  const cancelLinkBtn = wrap.querySelector('[data-anl-cancellink]');
-  const statusEl = wrap.querySelector('[data-anl-status]');
-  const items = (initialList || []).map(a => ({ ...a }));
-  const removedPaths = [];
-  let uploadedPaths = [];
-
-  const render = () => {
-    if (!items.length) {
-      listEl.innerHTML = '<p class="muted" style="margin:.2rem 0;font-size:.88rem">Noch keine Anleitung angehängt.</p>';
-      return;
-    }
-    listEl.innerHTML = items.map((a, i) => {
-      const ico = a.typ === 'pdf' ? '📄' : '🔗';
-      const sub = a.typ === 'pdf'
-        ? [a._file ? 'PDF (wird beim Speichern hochgeladen)' : 'PDF', formatBytes(a.groesse)].filter(Boolean).join(' · ')
-        : (() => { try { return new URL(a.url).hostname.replace(/^www\./, ''); } catch { return a.url || 'Link'; } })();
-      const canOpen = (a.typ === 'link' && a.url) || (a.typ === 'pdf' && a.pfad);
-      return `<div class="anl-item">
-        <span class="anl-ico">${ico}</span>
-        <div class="anl-meta"><div class="anl-title">${esc(a.titel || a.dateiname || 'Anleitung')}</div><div class="anl-sub">${esc(sub)}</div></div>
-        ${canOpen ? `<button type="button" class="btn small secondary" data-open="${i}">Öffnen</button>` : ''}
-        <button type="button" class="btn small danger anl-edit-only" data-rem="${i}" aria-label="Anleitung entfernen" title="Entfernen">🗑️</button>
-      </div>`;
-    }).join('');
-  };
-
-  pdfInp.onchange = e => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const v = validateAnleitungPdf(file);
-    if (!v.ok) return toast(v.error, 4000);
-    const title = (file.name || 'Anleitung.pdf').replace(/\.pdf$/i, '').trim() || 'PDF-Anleitung';
-    items.push({
-      id: crypto.randomUUID(),
-      titel: title,
-      typ: 'pdf',
-      url: '',
-      pfad: null,
-      dateiname: file.name || 'anleitung.pdf',
-      groesse: file.size,
-      hinzugefuegt_am: new Date().toISOString(),
-      _file: file,
-    });
-    render();
-  };
-
-  linkBtn.onclick = () => {
-    linkBox.classList.remove('hidden');
-    urlInp.focus();
-  };
-  cancelLinkBtn.onclick = () => {
-    linkBox.classList.add('hidden');
-    urlInp.value = '';
-    titelInp.value = '';
-  };
-  addLinkBtn.onclick = () => {
-    const v = validateAnleitungUrl(urlInp.value);
-    if (!v.ok) return toast(v.error, 4000);
-    const titel = titelInp.value.trim() || deriveLinkTitle(v.url);
-    items.push({
-      id: crypto.randomUUID(),
-      titel,
-      typ: 'link',
-      url: v.url,
-      pfad: null,
-      dateiname: null,
-      groesse: null,
-      hinzugefuegt_am: new Date().toISOString(),
-    });
-    urlInp.value = '';
-    titelInp.value = '';
-    linkBox.classList.add('hidden');
-    render();
-  };
-
-  listEl.onclick = e => {
-    const rem = e.target.closest('[data-rem]');
-    const op = e.target.closest('[data-open]');
-    if (rem) {
-      e.preventDefault();
-      const [x] = items.splice(Number(rem.dataset.rem), 1);
-      if (x?.typ === 'pdf' && x.pfad) removedPaths.push(x.pfad);
-      render();
-    } else if (op) {
-      e.preventDefault();
-      openAnleitung(items[Number(op.dataset.open)]).catch(fail);
-    }
-  };
-
-  render();
-  return {
-    items,
-    async commit(folder) {
-      const out = [];
-      for (const it of items) {
-        if (it._file) {
-          statusEl.textContent = 'Lädt PDF hoch …';
-          toast('PDF-Anleitung wird hochgeladen …', 10000);
-          const pfad = `${owner()}/${folder}/${crypto.randomUUID()}.pdf`;
-          const up = await sb.storage.from(ANL_BUCKET).upload(pfad, it._file, { contentType: 'application/pdf' });
-          if (up.error) { statusEl.textContent = ''; throw up.error; }
-          it.pfad = pfad;
-          delete it._file;
-          uploadedPaths.push(pfad);
-        }
-        const { _file, ...clean } = it;
-        out.push(clean);
-      }
-      statusEl.textContent = '';
-      return out;
-    },
-    async cleanup() {
-      if (removedPaths.length) {
-        try { await sb.storage.from(ANL_BUCKET).remove(removedPaths.splice(0)); } catch (e) { console.warn(e); }
-      }
-      uploadedPaths = [];
-    },
-    async rollback() {
-      if (uploadedPaths.length) {
-        try { await sb.storage.from(ANL_BUCKET).remove(uploadedPaths.splice(0)); } catch (e) { console.warn(e); }
-      }
-    },
-  };
+  if (!wrap) return { value: () => null };
+  wrap.querySelectorAll('[data-anl]').forEach(b => b.onclick = () => {
+    if (b.disabled) return;
+    wrap.dataset.val = b.dataset.anl;
+    wrap.querySelectorAll('[data-anl]').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-checked', String(x === b)); });
+  });
+  return { value: () => wrap.dataset.val === 'ja' ? true : wrap.dataset.val === 'nein' ? false : null };
 }
-async function removeAnleitungenFiles(row) {
-  const paths = anleitungenList(row).filter(a => a.typ === 'pdf' && a.pfad).map(a => a.pfad);
-  if (paths.length) {
-    try { await sb.storage.from(ANL_BUCKET).remove(paths); } catch (e) { console.warn(e); }
-  }
+/** Filter „Anleitung“ für Listen */
+function anleitungFilterHtml(id, val) {
+  const o = (v, l) => '<option value="' + v + '"' + ((val || '') === v ? ' selected' : '') + '>' + l + '</option>';
+  return '<select id="' + id + '" class="anl-filter" aria-label="Nach Anleitung filtern">'
+    + o('', 'Anleitung: Alle') + o('ja', '📄 Vorhanden') + o('nein', '📄 Fehlt') + o('offen', 'Nicht angegeben') + '</select>';
 }
-window.SortivaAnleitungen = { validateAnleitungUrl, validateAnleitungPdf, anleitungenList, formatBytes };
+const anleitungFilterMatch = (row, val) => !val || anlKey(row) === val;
 
 /** Preis kompakt für Listen: „0,76 € je Stück · 2,28 € gesamt“ */
 const priceCompact = (unit, qty) => {
@@ -859,6 +632,7 @@ function matches(t, f) {
   if (f.set && !(t.teil_sets || []).some(x => String(x.set_id) === f.set)) return false;
   if (f.nr === 'ohne' && hasNr(t)) return false;
   if (f.nr === 'mit' && !hasNr(t)) return false;
+  if (!anleitungFilterMatch(t, f.anl)) return false;
   if (!f.q) return true;
   const k = kisteById(t.kiste_id);
   const hay = norm([t.teile_nr, t.beschreibung, t.farbe, t.notiz, k && kisteLabel(k), k?.farbe, k?.ort, ...teilSets(t).map(setLabel)].join(' '));
@@ -873,7 +647,7 @@ function teilItem(t) {
     <div class="sub">${hasNr(t) ? 'Nr. ' + esc(t.teile_nr) + ' · ' : NR_BADGE + ' '}${cleanNr(t.farbe) ? dot(t.farbe) + esc(t.farbe) : ''}</div>
     <div class="sub">${[k ? '📦 ' + esc(kisteLabel(k)) : '', ...['reserve', 'set'].map(a => { const l = sets.filter(s => setArt(s) === a); return l.length ? artIcon(a) + ' ' + esc(l.map(s => s.set_nummer).join(', ')) : ''; })].filter(Boolean).join(' · ')}</div>
     ${priceSubHtml(t.euro, t.anzahl)}</div>
-    <div class="right"><b>${num(t.anzahl)}×</b>${anleitungenBadge(t)}</div></a>`;
+    <div class="right"><b>${num(t.anzahl)}×</b>${anleitungBadge(t)}</div></a>`;
 }
 
 function viewTeile() {
@@ -886,6 +660,7 @@ function viewTeile() {
       <select id="fKiste"><option value="">Alle Kisten</option><option value="none" ${f.kiste === 'none' ? 'selected' : ''}>Ohne Kiste</option>${state.kisten.map(k => `<option value="${k.id}" ${String(k.id) === f.kiste ? 'selected' : ''}>${esc(kisteLabel(k))}</option>`).join('')}</select>
       <select id="fSet"><option value="">Alle ${esc(artName('reserve'))} &amp; ${esc(artName('set'))}</option>${setOptions(state.sets, false, f.set)}</select>
       <select id="fNr"><option value="">Alle Nummern</option><option value="mit" ${f.nr === 'mit' ? 'selected' : ''}>Mit Nummer</option><option value="ohne" ${f.nr === 'ohne' ? 'selected' : ''}>Ohne Nummer</option></select>
+      ${anleitungFilterHtml('fAnl', f.anl)}
     </div>
     <div class="row" id="teileActions" style="margin:.4rem 0 .6rem;gap:.4rem;flex-wrap:wrap">
       <a class="btn small" href="#teil/neu" id="addTeil">＋ Teil</a>
@@ -906,6 +681,7 @@ function viewTeile() {
   document.getElementById('fKiste').onchange = e => { f.kiste = e.target.value; render(); };
   document.getElementById('fSet').onchange = e => { f.set = e.target.value; render(); };
   document.getElementById('fNr').onchange = e => { f.nr = e.target.value; render(); };
+  document.getElementById('fAnl').onchange = e => { f.anl = e.target.value; render(); };
   render();
 }
 
@@ -931,20 +707,18 @@ function viewTeil(id) {
         <dt>${esc(artName('reserve'))} / ${esc(artName('set'))}</dt><dd>${teilSets(t).map(s => `<a class="badge" href="#set/${s.id}">${artIcon(setArt(s))} ${esc(setLabel(s))}</a>`).join('') || '–'}</dd>
         ${t.notiz ? `<dt>Notiz</dt><dd>${esc(t.notiz)}</dd>` : ''}
       </dl>
-      ${anleitungenDetailHtml(t)}
+      ${anleitungDetailHtml(t)}
     </div>
     <div class="row">
       <a class="btn grow" href="#teil/${t.id}:bearbeiten">✏️ Bearbeiten</a>
       <button class="btn danger" id="del">🗑️ Löschen</button>
     </div>`;
   bindPhotoStrip(app);
-  bindAnleitungenDetail(app, t);
   document.getElementById('del').onclick = async () => {
     if (!confirm('Dieses Teil wirklich löschen?')) return;
     const { error } = await sb.from('teile').delete().eq('id', t.id);
     if (error) return fail(error);
     if (imgList(t).length) await sb.storage.from(BUCKET).remove(imgList(t));
-    await removeAnleitungenFiles(t);
     state.teile = state.teile.filter(x => x.id !== t.id);
     toast('Gelöscht.'); location.hash = '#teile';
   };
@@ -978,8 +752,8 @@ function teilForm(t) {
       <select id="setSel"></select>
       <div class="row" style="margin-top:.4rem"><button type="button" class="btn small secondary grow" id="newRes">＋ Neu in ${esc(artName('reserve'))}</button><button type="button" class="btn small secondary grow" id="newSet">＋ Neu in ${esc(artName('set'))}</button></div>
       <div id="chips" class="chips"></div>
-      <label>Anleitungen (PDF oder Original-Link)</label>
-      ${anleitungenHtml('tanl')}
+      <label>Anleitung</label>
+      ${anleitungChoiceHtml('tanl', t)}
       <label for="notiz">Notiz</label><textarea id="notiz">${esc(t.notiz)}</textarea>
       <div style="height:1rem"></div>
       <button class="btn block" type="submit" id="save">💾 Speichern</button>
@@ -990,7 +764,7 @@ function teilForm(t) {
   const fillSets = () => { sSel.innerHTML = `<option value="">Zuordnen …</option>` + setOptions(state.sets.filter(s => !chosenSets.includes(s.id)), false);
     document.getElementById('chips').innerHTML = chosenSets.map(id => { const s = setById(id); return `<span class="chip">${artIcon(setArt(s))} ${esc(setLabel(s))}<button type="button" data-id="${id}" aria-label="entfernen">×</button></span>`; }).join(''); };
   const gal = galleryEditor('tgal', imgList(t));
-  const anl = anleitungenEditor('tanl', anleitungenList(t));
+  const anl = bindAnleitungChoice('tanl');
   fillKisten(t.kiste_id); fillSets();
   sSel.onchange = () => { if (sSel.value) { chosenSets.push(Number(sSel.value)); fillSets(); } };
   document.getElementById('chips').onclick = e => { const id = e.target.dataset?.id; if (id) { chosenSets = chosenSets.filter(x => x !== Number(id)); fillSets(); } };
@@ -1030,18 +804,17 @@ function teilForm(t) {
       if (!row.teile_nr && !row.beschreibung && !gal.count()) throw new Error('Bitte mindestens Teile-Nr., Beschreibung oder Foto angeben.');
       row.bilder = await gal.commit('teile');
       row.bild_url = row.bilder[0] || null;
-      try { row.anleitungen = await anl.commit('teile'); } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
+      row.anleitung_vorhanden = anl.value();
       let saved;
       try {
         if (isNew) { const r = await sb.from('teile').insert({ ...row, user_id: owner() }).select().single(); if (r.error) throw r.error; saved = r.data; }
         else { const r = await sb.from('teile').update(row).eq('id', t.id).select().single(); if (r.error) throw r.error; saved = r.data; }
-      } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
+      } catch (e) { await gal.rollback(); throw e; }
       const before = (t.teil_sets || []).map(x => x.set_id);
       const add = chosenSets.filter(x => !before.includes(x)), rem = before.filter(x => !chosenSets.includes(x));
       if (add.length) { const r = await sb.from('teil_sets').insert(add.map(set_id => ({ teil_id: saved.id, set_id, user_id: owner() }))); if (r.error) throw r.error; }
       if (rem.length) { const r = await sb.from('teil_sets').delete().eq('teil_id', saved.id).in('set_id', rem); if (r.error) throw r.error; }
       await gal.cleanup();
-      await anl.cleanup();
       saved.teil_sets = chosenSets.map(set_id => ({ set_id }));
       await loadImageUrls([saved]);
       state.teile = isNew ? [saved, ...state.teile] : state.teile.map(x => x.id === saved.id ? saved : x);
@@ -1228,10 +1001,10 @@ function setDialogX(cfg, s, art = 'reserve', opts = {}) {
       <div><label>Teile (laut Anleitung)</label><input name="teile_anzahl" inputmode="numeric" value="${esc(s?.teile_anzahl ?? '')}"></div></div>` : ''}
     <label>Notiz</label><textarea name="notiz">${esc(s?.notiz)}</textarea>
     <label>Fotos</label>${galleryHtml('sgal')}
-    <label>Anleitungen (PDF oder Original-Link)</label>${anleitungenHtml('sanl')}
+    <label>Anleitung</label>${anleitungChoiceHtml('sanl', s)}
     <div class="row" style="margin-top:1rem"><button class="btn grow" type="submit">Speichern</button><button class="btn secondary" type="button" data-cancel>Abbrechen</button></div></form>`);
   const gal = galleryEditor('sgal', imgList(s));
-  const anl = anleitungenEditor('sanl', anleitungenList(s));
+  const anl = bindAnleitungChoice('sanl');
   dialog.current._save = async d => {
     const f = d.querySelector('form');
     const row = formVals(f, (cfg.lego ? ['set_nummer', 'name', 'notiz', 'jahr', 'teile_anzahl'] : ['set_nummer', 'name', 'notiz']).concat(fromPart ? [] : SET_PART_FIELDS));
@@ -1252,7 +1025,7 @@ function setDialogX(cfg, s, art = 'reserve', opts = {}) {
       }
     }
     row.bilder = await gal.commit(cfg.folder);
-    try { row.anleitungen = await anl.commit(cfg.folder); } catch (e) { await gal.rollback(); await anl.rollback(); throw e; }
+    row.anleitung_vorhanden = anl.value();
     let r;
     try {
       r = s ? await sb.from(cfg.table).update(row).eq('id', s.id).select().single()
@@ -1260,12 +1033,10 @@ function setDialogX(cfg, s, art = 'reserve', opts = {}) {
       if (r.error) throw r.error;
     } catch (e) {
       await gal.rollback();
-      await anl.rollback();
       if (String(e?.code) === '23505') throw new Error('Diese Nummer gibt es hier schon.');
       throw e;
     }
     await gal.cleanup();
-    await anl.cleanup();
     cfg.put((s ? cfg.list().map(x => x.id === s.id ? r.data : x) : [...cfg.list(), r.data]).sort((a, b) => sortNat(a.set_nummer, b.set_nummer)));
     toast(fromPart ? 'Angelegt und zugeordnet – bitte das Teil noch speichern.' : 'Gespeichert ✔', fromPart ? 4500 : 2500); return r.data;
   };
@@ -1362,7 +1133,7 @@ function setListItem(s, n, da, href, extra = '', teile = []) {
     <div class="info"><div class="title">${esc(s.set_nummer)} ${esc(s.name || '')}</div>
     ${s.beschreibung ? `<div class="sub">${esc(s.beschreibung)}</div>` : ''}
     <div class="sub">${extra}${num(n)} Teile erfasst</div></div>
-    <div class="right">${da == null ? `<b>${num(n)}</b>` : `<span class="badge ${da === n ? 'green' : 'red'}">${da}/${n} da</span>`}${anleitungenBadge(s)}</div></a>`;
+    <div class="right">${da == null ? `<b>${num(n)}</b>` : `<span class="badge ${da === n ? 'green' : 'red'}">${da}/${n} da</span>`}${anleitungBadge(s)}</div></a>`;
 }
 /** Angaben eines Reserve/Set-Eintrags (wie bei Teilen) */
 function setFactsHtml(s) {
@@ -1390,15 +1161,16 @@ function setMatches(s, q) {
   const txt = norm([s.set_nummer, s.name, s.notiz, s.beschreibung, s.farbe].filter(Boolean).join(' '));
   return norm(q).split(/\s+/).filter(Boolean).every(w => txt.includes(w) || (normNr(w) && nr.includes(normNr(w))));
 }
-function setSearchHtml(nm, val) {
+function setSearchHtml(nm, val, anlVal) {
   return `<div class="search" style="display:flex;gap:.4rem;align-items:center"><input id="sq" type="search" style="flex:1" placeholder="${esc(nm)} durchsuchen: Nummer, Name, Notiz …" value="${esc(val || '')}" autocomplete="off">
     <button type="button" class="btn small secondary" id="sqClear" title="Suche leeren" ${val ? '' : 'hidden'}>✕</button></div>
+    <div class="anl-filterrow">${anleitungFilterHtml('sAnl', anlVal)}</div>
     <div id="sCount" class="muted" style="margin-bottom:.5rem"></div><div id="sList" class="list"></div>`;
 }
 function bindSetSearch(key, list, nm, itemHtml) {
   const q = document.getElementById('sq'), clr = document.getElementById('sqClear');
   const render = () => {
-    const v = setSearchQ[key] || '', res = list.filter(s => setMatches(s, v));
+    const v = setSearchQ[key] || '', af = setSearchQ[key + '-anl'] || '', res = list.filter(s => setMatches(s, v) && anleitungFilterMatch(s, af));
     clr.hidden = !v;
     document.getElementById('sCount').textContent = v ? `${num(res.length)} von ${num(list.length)} Einträgen` : `${num(list.length)} Einträge`;
     document.getElementById('sList').innerHTML = res.map(itemHtml).join('')
@@ -1406,6 +1178,8 @@ function bindSetSearch(key, list, nm, itemHtml) {
   };
   q.oninput = () => { setSearchQ[key] = q.value; render(); };
   clr.onclick = () => { setSearchQ[key] = ''; q.value = ''; render(); q.focus(); };
+  const anlSel = document.getElementById('sAnl');
+  if (anlSel) anlSel.onchange = () => { setSearchQ[key + '-anl'] = anlSel.value; render(); };
   render();
 }
 function viewSets(art = 'reserve') {
@@ -1414,7 +1188,7 @@ function viewSets(art = 'reserve') {
   app.innerHTML = `
     <h1>${artIcon(art)} ${esc(nm)}</h1>
     <button class="btn block" id="ns" style="margin-bottom:.8rem">＋ Neu in ${esc(nm)}</button>
-    ${setSearchHtml(nm, setSearchQ['pm-' + art])}`;
+    ${setSearchHtml(nm, setSearchQ['pm-' + art], setSearchQ['pm-' + art + '-anl'])}`;
   bindSetSearch('pm-' + art, list, nm, s => { const teile = state.teile.filter(t => (t.teil_sets || []).some(x => x.set_id === s.id));
     return setListItem(s, teile.length, teile.filter(t => t.anzahl > 0).length, '#set/' + s.id, '', teile); });
   document.getElementById('ns').onclick = async () => { const s = await setDialog(null, art); if (s) location.hash = '#set/' + s.id; };
@@ -1434,7 +1208,7 @@ function viewSet(id) {
       <h1 style="margin-bottom:.3rem">${artIcon(art)} ${esc(s.set_nummer)} ${esc(s.name || '')}</h1>
       ${setFactsHtml(s, false)}
       ${s.notiz ? `<p>${esc(s.notiz)}</p>` : ''}
-      ${anleitungenDetailHtml(s)}
+      ${anleitungDetailHtml(s)}
       <p><span class="badge green">${da.length} Teile vorhanden</span>${fehlt.length ? `<span class="badge red">${fehlt.length} fehlen</span>` : ''}<span class="badge">${num(sum.stueck)} Stück</span><span class="badge">${euro(sum.wert)}</span></p>
       <div class="row"><a class="btn small" href="#teil/neu?set=${s.id}">＋ Teil zuordnen</a><button class="btn small secondary" id="es">✏️ Bearbeiten</button>
       ${teile.length ? '' : '<button class="btn small danger" id="ds">🗑️ Löschen</button>'}</div>
@@ -1442,12 +1216,10 @@ function viewSet(id) {
     ${fehlt.length ? `<h2>Fehlt (Anzahl 0)</h2><div class="list">${fehlt.map(teilItem).join('')}</div>` : ''}
     <h2>Vorhanden</h2><div class="list">${da.map(teilItem).join('') || '<div class="card center muted">Noch keine Teile zugeordnet.</div>'}</div>`;
   bindPhotoStrip(app);
-  bindAnleitungenDetail(app, s);
   document.getElementById('es').onclick = async () => { const r = await setDialog(s); if (r) { if (r.id !== s.id) location.hash = '#set/' + r.id; else route(); } };
   const ds = document.getElementById('ds');
   if (ds) ds.onclick = async () => { if (!confirm('Wirklich löschen?')) return; const { error } = await sb.from('sets').delete().eq('id', s.id); if (error) return fail(error);
     if (imgList(s).length) sb.storage.from(BUCKET).remove(imgList(s)).catch(console.warn);
-    removeAnleitungenFiles(s);
     state.sets = state.sets.filter(x => x.id !== s.id); location.hash = back; };
 }
 

@@ -149,81 +149,45 @@ async function checkNoOverflow(page, sel) {
     await page.goto(base + '/index.html#reserve', { waitUntil: 'networkidle' });
     await page.waitForSelector('#sList');
 
-    // Unit checks for URL & PDF validation
-    const valChecks = await page.evaluate(() => {
-      const A = window.SortivaAnleitungen;
-      return {
-        jsReject: !A.validateAnleitungUrl('javascript:alert(1)').ok,
-        dataReject: !A.validateAnleitungUrl('data:text/html,<script>1</script>').ok,
-        httpsOk: A.validateAnleitungUrl('https://www.playmobil.de/anleitung/3666.pdf').ok,
-        bareOk: A.validateAnleitungUrl('lego.com/service/buildinginstructions/75192').ok,
-        txtReject: !A.validateAnleitungPdf({ name: 'test.txt', type: 'text/plain', size: 100 }).ok,
-        bigReject: !A.validateAnleitungPdf({ name: 'big.pdf', type: 'application/pdf', size: 60 * 1024 * 1024 }).ok,
-        pdfOk: A.validateAnleitungPdf({ name: '3666.pdf', type: 'application/pdf', size: 1024 }).ok,
-      };
-    });
-    ok('F2: URL- & PDF-Validierung (XSS/Typ/Größe)', Object.values(valChecks).every(Boolean), valChecks);
-
-    // Open Playmobil Set 1 (#set/1), edit it, attach Link + PDF
+    // F2 (seit t70): Anleitung nur noch auswaehlen - Vorhanden / Fehlt / Keine Angabe
     await page.goto(base + '/index.html#set/1', { waitUntil: 'networkidle' });
     await page.waitForSelector('#es');
     await page.click('#es');
     await page.waitForSelector('#sanl');
-
-    // Add original link
-    await page.click('#sanl [data-anl-linkbtn]');
-    await page.fill('#sanl [data-anl-url]', 'https://www.playmobil.de/bauanleitung-3666.pdf');
-    await page.fill('#sanl [data-anl-titel]', 'Original Playmobil Anleitung 3666');
-    await page.click('#sanl [data-anl-addlink]');
-
-    // Add PDF via file input
-    const pdfBuf = Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF', 'utf8');
-    await page.setInputFiles('#sanl [data-anl-pdf]', {
-      name: 'Ritterburg-3666-Scan.pdf',
-      mimeType: 'application/pdf',
-      buffer: pdfBuf,
-    });
-
+    const segCount = await page.locator('#sanl [data-anl]').count();
+    const uploadGone = await page.locator('#sanl [data-anl-pdf], #sanl [data-anl-linkbtn]').count();
+    ok('F2: Auswahl Anleitung (3 Stufen), kein PDF-Upload/Link mehr', segCount === 3 && uploadGone === 0, { segCount, uploadGone });
+    await page.click('#sanl [data-anl="ja"]');
     const ovAnl = await checkNoOverflow(page, 'dialog');
-    ok('F2: Anleitungen-Editor ohne Überlauf bei 360×740', !ovAnl.pageOverflow && !ovAnl.elOverflow, ovAnl);
-    await page.screenshot({ path: path.join(SHOT, 't69-anleitungen-360x740.png') });
-
-    // Save Set 1
+    ok('F2: Anleitung-Auswahl ohne Ueberlauf bei 360x740', !ovAnl.pageOverflow && !ovAnl.elOverflow, ovAnl);
     await page.click('dialog button[type="submit"]');
     await page.waitForSelector('.anl-detail');
-    const detailItems = await page.locator('.anl-detail .anl-item').count();
-    const storedPdf = await page.evaluate(() => window.__mock.db().storage.some(p => p.endsWith('.pdf')));
-    ok('F2: Playmobil Set speichert Link + PDF & zeigt sie im Detail', detailItems === 2 && storedPdf, { detailItems, storedPdf });
+    const detTxt = await page.locator('.anl-detail').innerText();
+    const stored = await page.evaluate(() => window.__mock.db().sets.find(s => s.id === 1).anleitung_vorhanden);
+    ok('F2: Playmobil Set speichert Vorhanden & zeigt es im Detail', stored === true && /Vorhanden/.test(detTxt), { stored, detTxt });
 
-    // Check badge on Reserve list
     await page.goto(base + '/index.html#reserve', { waitUntil: 'networkidle' });
     await page.waitForSelector('.anl-badge');
     const badgeTxt = await page.locator('.anl-badge').first().textContent();
-    ok('F2: Reserve-Karte zeigt 📄 2 Badge', badgeTxt.includes('2'), badgeTxt);
+    ok('F2: Reserve-Karte zeigt Badge vorhanden', badgeTxt.includes('vorhanden'), badgeTxt);
 
-    // Check Read-Only mode hides edit controls on Anleitungen while keeping Öffnen
     await page.goto(base + '/index.html#set/1', { waitUntil: 'networkidle' });
     await page.waitForSelector('.anl-detail');
     const roCheck = await page.evaluate(() => {
       document.body.classList.add('readonly');
-      const openVisible = getComputedStyle(document.querySelector('.anl-open')).display !== 'none';
       const editHidden = getComputedStyle(document.querySelector('#es')).display === 'none';
       document.body.classList.remove('readonly');
-      return { openVisible, editHidden };
+      return { editHidden };
     });
-    ok('F2: Read-Only zeigt Öffnen, versteckt Bearbeiten', roCheck.openVisible && roCheck.editHidden, roCheck);
+    ok('F2: Read-Only versteckt Bearbeiten', roCheck.editHidden, roCheck);
 
-    // Check LEGO Teil edit form has Anleitungen editor & saves
     await page.goto(base + '/index.html#l/teil/41:bearbeiten', { waitUntil: 'networkidle' });
     await page.waitForSelector('#lanl');
-    await page.click('#lanl [data-anl-linkbtn]');
-    await page.fill('#lanl [data-anl-url]', 'https://www.lego.com/service/buildinginstructions/75192');
-    await page.fill('#lanl [data-anl-titel]', 'LEGO Original-Anleitung');
-    await page.click('#lanl [data-anl-addlink]');
+    await page.click('#lanl [data-anl="nein"]');
     await page.click('#f button.block');
     await page.waitForSelector('.anl-detail');
-    const legoAnlCount = await page.locator('.anl-detail .anl-item').count();
-    ok('F2: LEGO-Teil speichert & zeigt Anleitung im Detail', legoAnlCount === 1, legoAnlCount);
+    const legoDet = await page.locator('.anl-detail').innerText();
+    ok('F2: LEGO-Teil speichert Fehlt & zeigt es im Detail', /Fehlt/.test(legoDet), legoDet);
 
     // ---------- PART 3: Multi-Format-Export ----------
     // Inject an XSS payload into a part description in mock DB to verify HTML escaping!
@@ -260,22 +224,22 @@ async function checkNoOverflow(page, sel) {
         backupVersion: parsed.meta?.sortiva_backup_version,
         pmTeile: parsed.playmobil?.teile?.length,
         pmLinks: parsed.playmobil?.teil_sets?.length,
-        pmSetAnl: parsed.playmobil?.sets?.find(s => s.id === 1)?.anleitungen?.length,
+        pmSetAnl: parsed.playmobil?.sets?.find(s => s.id === 1)?.anleitung_vorhanden,
         legoTeile: parsed.lego?.teile?.length,
         zipBytes,
         htmlHasEscapedScript: htmlStr.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'),
         htmlHasRawScript: htmlStr.includes('<script>alert("xss")</script>'),
-        htmlHasAnlLink: htmlStr.includes('https://www.playmobil.de/bauanleitung-3666.pdf'),
+        htmlHasAnlStatus: htmlStr.includes('Vorhanden'),
         xlsxOk,
       };
     });
 
     ok('F3: JSON-Backup vollständig (Version, Teile, Verknüpfungen, Anleitungen, LEGO)',
-      expRes.backupVersion === 1 && expRes.pmTeile >= 2 && expRes.pmLinks >= 3 && expRes.pmSetAnl === 2 && expRes.legoTeile >= 1,
+      expRes.backupVersion === 1 && expRes.pmTeile >= 2 && expRes.pmLinks >= 3 && expRes.pmSetAnl === true && expRes.legoTeile >= 1,
       { backupVersion: expRes.backupVersion, pmTeile: expRes.pmTeile, pmLinks: expRes.pmLinks, pmSetAnl: expRes.pmSetAnl, legoTeile: expRes.legoTeile });
 
-    ok('F3: HTML-Übersicht escapet XSS sauber & enthält Anleitungs-Link',
-      expRes.htmlHasEscapedScript && !expRes.htmlHasRawScript && expRes.htmlHasAnlLink,
+    ok('F3: HTML-Übersicht escapet XSS sauber & zeigt Anleitung-Status',
+      expRes.htmlHasEscapedScript && !expRes.htmlHasRawScript && expRes.htmlHasAnlStatus,
       { escaped: expRes.htmlHasEscapedScript, raw: expRes.htmlHasRawScript, anlLink: expRes.htmlHasAnlLink });
 
     ok('F3: XLSX-Arbeitsmappe wird sauber erzeugt', expRes.xlsxOk === true, expRes.xlsxOk);

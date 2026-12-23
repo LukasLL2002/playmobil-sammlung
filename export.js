@@ -10,14 +10,8 @@
     if (!iso) return '';
     try { return new Date(iso).toLocaleDateString('de-DE'); } catch { return String(iso); }
   };
-  const fmtAnleitungen = row => {
-    const list = (typeof anleitungenList === 'function') ? anleitungenList(row) : (Array.isArray(row?.anleitungen) ? row.anleitungen : []);
-    return list.map(a => {
-      const t = a.titel || a.dateiname || (a.typ === 'pdf' ? 'PDF-Anleitung' : 'Anleitung');
-      if (a.typ === 'link' && a.url) return t + ' (' + a.url + ')';
-      return t + ' [PDF in Sortiva]';
-    }).join(' | ');
-  };
+  /** Anleitung: "Vorhanden" / "Fehlt" / "" (keine Angabe) */
+  const anlExportText = row => row && row.anleitung_vorhanden === true ? 'Vorhanden' : row && row.anleitung_vorhanden === false ? 'Fehlt' : '';
 
   // ---------- CSV (UTF-8 BOM + Semikolon, Excel-DE-freundlich) ----------
   function csvCell(v) {
@@ -226,7 +220,7 @@
       sheets.push({
         file: prefix.toLowerCase() + '_teile.csv',
         sheet: prefix + ' Teile',
-        headers: ['Teile-Nr.', 'Farbe', 'Beschreibung', 'Anzahl', 'Einzelpreis (€)', 'Gesamtwert (€)', 'Kiste/Tüte', 'Sets / Reserve', 'Notiz', 'Fotos', 'Anleitungen', 'Erfasst am'],
+        headers: ['Teile-Nr.', 'Farbe', 'Beschreibung', 'Anzahl', 'Einzelpreis (€)', 'Gesamtwert (€)', 'Kiste/Tüte', 'Sets / Reserve', 'Notiz', 'Fotos', 'Anleitung', 'Erfasst am'],
         rows: (block.teile || []).map(t => {
           const k = kMap.get(t.kiste_id);
           const sids = linksByTeil.get(t.id) || [];
@@ -242,7 +236,7 @@
             sids.map(id => sLbl(sMap.get(id))).filter(Boolean).join(', '),
             t.notiz || '',
             pics || '',
-            fmtAnleitungen(t),
+            anlExportText(t),
             fmtDate(t.created_at),
           ];
         }),
@@ -250,7 +244,7 @@
 
       const reserve = (block.sets || []).filter(s => (s.art || 'reserve') !== 'set');
       const setsOnly = (block.sets || []).filter(s => s.art === 'set');
-      const setHead = ['Nummer', 'Name', 'Beschreibung', 'Notiz', 'Teile zugeordnet', 'Fotos', 'Anleitungen'].concat(isLego ? ['Jahr', 'Teile laut Anleitung'] : []);
+      const setHead = ['Nummer', 'Name', 'Beschreibung', 'Notiz', 'Teile zugeordnet', 'Fotos', 'Anleitung'].concat(isLego ? ['Jahr', 'Teile laut Anleitung'] : []);
       const mapSet = s => {
         const pics = Array.isArray(s.bilder) && s.bilder.length ? s.bilder.length : (s.bild_url ? 1 : 0);
         return [
@@ -260,7 +254,7 @@
           s.notiz || '',
           linksBySet.get(s.id) || 0,
           pics || '',
-          fmtAnleitungen(s),
+          anlExportText(s),
         ].concat(isLego ? [s.jahr ?? '', s.teile_anzahl ?? ''] : []);
       };
       sheets.push({ file: prefix.toLowerCase() + '_reserve.csv', sheet: prefix + ' Reserve', headers: setHead, rows: reserve.map(mapSet) });
@@ -361,8 +355,8 @@
       'Alle CSV-Dateien sind UTF-8 mit BOM und Semikolon (;) getrennt,',
       'damit sie in Excel auf Deutsch direkt mit Umlauten geöffnet werden.',
       '',
-      'Hinweis: Hochgeladene Fotos und PDF-Anleitungen bleiben sicher in deiner',
-      'Sortiva-Sammlung gespeichert und sind hier als Verweis/Link aufgeführt.',
+      'Hinweis: Hochgeladene Fotos bleiben sicher in deiner Sortiva-Sammlung',
+      'gespeichert und sind hier nur als Anzahl aufgeführt.',
       '',
       'Enthaltene Dateien:',
       ...sheets.map(s => '- ' + s.file + ' (' + s.rows.length + ' Einträge)'),
@@ -403,16 +397,10 @@
     } catch { return ''; }
   }
   function renderAnlHtml(row) {
-    const list = (typeof anleitungenList === 'function') ? anleitungenList(row) : (Array.isArray(row?.anleitungen) ? row.anleitungen : []);
-    if (!list.length) return '';
-    return list.map(a => {
-      const t = escHtml(a.titel || a.dateiname || (a.typ === 'pdf' ? 'PDF-Anleitung' : 'Anleitung'));
-      if (a.typ === 'link') {
-        const h = safeHref(a.url);
-        return h ? '<a href="' + escHtml(h) + '" target="_blank" rel="noopener noreferrer">🔗 ' + t + '</a>' : '🔗 ' + t;
-      }
-      return '📄 ' + t + ' <span class="muted">(PDF)</span>';
-    }).join('<br>');
+    const txt = anlExportText(row);
+    if (txt === 'Vorhanden') return '<span class="ok">📄 Vorhanden</span>';
+    if (txt === 'Fehlt') return '<span class="miss">📄 Fehlt</span>';
+    return '';
   }
   function buildExportHtml(data) {
     const sheets = buildSheets(data);
@@ -433,7 +421,7 @@
         if (!linksByTeil.has(l.teil_id)) linksByTeil.set(l.teil_id, []);
         linksByTeil.get(l.teil_id).push(l.set_id);
       }
-      sections.push(renderTable(label + ' – Teile', ['Nr.', 'Farbe', 'Beschreibung', 'Anzahl', 'Preis', 'Kiste', 'Sets', 'Anleitungen', 'Notiz'],
+      sections.push(renderTable(label + ' – Teile', ['Nr.', 'Farbe', 'Beschreibung', 'Anzahl', 'Preis', 'Kiste', 'Sets', 'Anleitung', 'Notiz'],
         (block.teile || []).map(t => {
           const k = kMap.get(t.kiste_id);
           const sTxt = (linksByTeil.get(t.id) || []).map(id => { const s = sMap.get(id); return s ? [s.set_nummer, s.name].filter(Boolean).join(' ') : ''; }).filter(Boolean).join(', ');
@@ -447,7 +435,7 @@
             + '<td>' + renderAnlHtml(t) + '</td>'
             + '<td>' + escHtml(t.notiz || '') + '</td></tr>';
         })));
-      const setHead = ['Bereich', 'Nummer', 'Name', 'Beschreibung', 'Anleitungen', 'Notiz'].concat(isLego ? ['Jahr', 'Teile'] : []);
+      const setHead = ['Bereich', 'Nummer', 'Name', 'Beschreibung', 'Anleitung', 'Notiz'].concat(isLego ? ['Jahr', 'Teile'] : []);
       sections.push(renderTable(label + ' – Reserve & Sets', setHead,
         (block.sets || []).map(s => '<tr><td>' + escHtml(s.art === 'set' ? 'Sets' : 'Reserve') + '</td>'
           + '<td>' + escHtml(s.set_nummer || '') + '</td>'
@@ -490,7 +478,7 @@
       + '<title>Sortiva Übersicht – ' + escHtml(ymd()) + '</title>'
       + '<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:1.2rem;background:#f5f7fb;color:#1b2430;line-height:1.4}'
       + 'header{display:flex;flex-wrap:wrap;gap:.8rem;align-items:center;justify-content:space-between;background:#fff;padding:1rem 1.2rem;border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.06);margin-bottom:1rem}'
-      + 'h1{margin:0;font-size:1.35rem}h2{margin:1.2rem 0 .5rem;font-size:1.1rem}.cnt{color:#607080;font-weight:400}.muted{color:#607080;font-size:.9rem}'
+      + 'h1{margin:0;font-size:1.35rem}h2{margin:1.2rem 0 .5rem;font-size:1.1rem}.cnt{color:#607080;font-weight:400}.muted{color:#607080;font-size:.9rem}.ok{color:#2e7d32;font-weight:600;white-space:nowrap}.miss{color:#c62828;font-weight:600;white-space:nowrap}'
       + '.bar{display:flex;flex-wrap:wrap;gap:.6rem;margin-bottom:1rem}.bar input{flex:1 1 220px;padding:.6rem .8rem;border:1px solid #cfd8e3;border-radius:10px;font:inherit}'
       + '.btn{background:#1565c0;color:#fff;border:0;border-radius:10px;padding:.6rem 1rem;font:inherit;font-weight:600;cursor:pointer}'
       + 'section{background:#fff;padding:1rem;border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.05);margin-bottom:1rem}'
@@ -502,7 +490,7 @@
       + '<button class="btn noprint" onclick="window.print()">🖨️ Als PDF drucken</button></header>'
       + '<div class="bar noprint"><input id="q" type="search" placeholder="In dieser Übersicht suchen …" oninput="filterRows(this.value)"></div>'
       + sections.join('')
-      + '<p class="muted" style="text-align:center">Hinweis: Hochgeladene Fotos und PDF-Anleitungen bleiben in deiner Sortiva-App gespeichert.</p>'
+      + '<p class="muted" style="text-align:center">Hinweis: Hochgeladene Fotos bleiben in deiner Sortiva-App gespeichert.</p>'
       + '<script>function filterRows(v){v=String(v||"").toLowerCase().trim();document.querySelectorAll("tbody tr").forEach(function(tr){tr.style.display=!v||tr.textContent.toLowerCase().indexOf(v)!==-1?"":"none";});}<\/script>'
       + '</body></html>';
   }
@@ -527,12 +515,12 @@
       + '<label style="font-weight:700;display:block;margin:.85rem 0 .4rem">Format wählen</label>'
       + '<div class="exp-formats">'
       + '<button type="button" class="exp-btn" data-fmt="xlsx"><span class="exp-ico">📊</span><span class="exp-txt"><b>Excel-Tabelle (.xlsx)</b><small>Mehrere Blätter, direkt für Excel &amp; LibreOffice</small></span></button>'
-      + '<button type="button" class="exp-btn" data-fmt="json"><span class="exp-ico">💾</span><span class="exp-txt"><b>Vollständiges Backup (.json)</b><small>Alle Daten, Verknüpfungen &amp; Anleitungen-Infos zum Archivieren</small></span></button>'
+      + '<button type="button" class="exp-btn" data-fmt="json"><span class="exp-ico">💾</span><span class="exp-txt"><b>Vollständiges Backup (.json)</b><small>Alle Daten &amp; Verknüpfungen zum Archivieren</small></span></button>'
       + '<button type="button" class="exp-btn" data-fmt="csv"><span class="exp-ico">📑</span><span class="exp-txt"><b>CSV-Tabellen als ZIP (.zip)</b><small>Einzelne CSV-Dateien (UTF-8, Semikolon) für jedes Programm</small></span></button>'
       + '<button type="button" class="exp-btn" data-fmt="html"><span class="exp-ico">🖨️</span><span class="exp-txt"><b>Druckbare Übersicht / PDF (.html)</b><small>Offline im Browser öffnen, durchsuchen oder als PDF drucken</small></span></button>'
       + '</div>'
       + '<p id="expStatus" class="muted" style="font-size:.85rem;margin:.6rem 0 0" aria-live="polite"></p>'
-      + '<p class="muted" style="font-size:.82rem;margin:.55rem 0 0">Hinweis: Hochgeladene Fotos und PDF-Anleitungen bleiben sicher in der App gespeichert und werden im Export als Verweis/Link aufgeführt.</p>'
+      + '<p class="muted" style="font-size:.82rem;margin:.55rem 0 0">Hinweis: Hochgeladene Fotos bleiben sicher in der App gespeichert und sind im Export nur als Verweis aufgeführt.</p>'
       + '<div class="row dlgbtns"><button type="button" class="btn secondary grow" id="expClose">Schließen</button></div>'
       + '</form>';
     document.body.appendChild(d);
